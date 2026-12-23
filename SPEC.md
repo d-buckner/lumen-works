@@ -210,6 +210,8 @@ label.
   new work until the count drops.
 - Claim by swapping `ready` to `working` with `gh issue edit`. Before starting,
   check for an open PR linked to the issue and for an active run in SQLite.
+  Mark older blocked runs for the same issue as done so status shows only the
+  current run.
 - Order: oldest `ready` issue first. Fill slots until both limits are reached.
 - Merges are serialized per repository even when `repo.max_concurrent` is above
   1. Take a per-repo merge lock with `flock` before the merge gate. A second run

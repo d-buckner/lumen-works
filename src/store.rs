@@ -211,6 +211,15 @@ impl Store {
         }
         conn.execute_batch(&schema_sql())
             .map_err(|e| sqlite_error("create schema", e))?;
+        conn.execute(
+            "UPDATE runs SET phase = 'done', lease_until = 0, updated_at = ?1
+             WHERE phase = 'blocked' AND EXISTS (
+               SELECT 1 FROM runs newer
+               WHERE newer.repo = runs.repo AND newer.issue = runs.issue AND newer.id > runs.id
+             )",
+            params![now_unix()],
+        )
+        .map_err(|e| sqlite_error("supersede stale blocked runs", e))?;
         Ok(Self { conn })
     }
 
@@ -428,6 +437,29 @@ impl Store {
             )
             .map_err(|e| sqlite_error("insert run", e))?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn supersede_blocked_runs(
+        &self,
+        repo: &str,
+        issue: i64,
+        now: i64,
+    ) -> Result<(), LumenError> {
+        parse_repo_name(repo)?;
+        validate_positive(issue, "issue")?;
+        if now < 0 {
+            return Err(LumenError::Usage(
+                "now must be a non-negative unix timestamp".to_string(),
+            ));
+        }
+        self.conn
+            .execute(
+                "UPDATE runs SET phase = 'done', lease_until = 0, updated_at = ?1
+                 WHERE repo = ?2 AND issue = ?3 AND phase = 'blocked'",
+                params![now, repo, issue],
+            )
+            .map_err(|e| sqlite_error("supersede blocked runs", e))?;
+        Ok(())
     }
 
     pub fn get_run(&self, run_id: i64) -> Result<Option<Run>, LumenError> {
@@ -916,6 +948,64 @@ mod tests {
         let other_issue = insert_test_run(&store, "owner/name", 8, 500, 100);
         let other_repo = insert_test_run(&store, "owner/other", 7, 500, 100);
         assert_ne!(other_issue, other_repo);
+    }
+
+    #[test]
+    fn superseding_blocked_runs_clears_old_rows_from_status_queries() {
+        let (_tmp, _ctx, store) = open_store();
+        let blocked = insert_test_run(&store, "owner/name", 7, 500, 100);
+        store.block_run(blocked, "needs a decision").unwrap();
+        let active = insert_test_run(&store, "owner/name", 7, 500, 200);
+        assert_eq!(
+            store.get_run(blocked).unwrap().unwrap().phase,
+            PHASE_BLOCKED
+        );
+
+        store.supersede_blocked_runs("owner/name", 7, 300).unwrap();
+        let old = store.get_run(blocked).unwrap().unwrap();
+        assert_eq!(old.phase, PHASE_DONE);
+        assert_eq!(old.lease_until, 0);
+        assert_eq!(old.updated_at, 300);
+        assert_eq!(
+            store
+                .list_unfinished_runs()
+                .unwrap()
+                .into_iter()
+                .map(|run| run.id)
+                .collect::<Vec<_>>(),
+            vec![active]
+        );
+    }
+
+    #[test]
+    fn open_supersedes_legacy_blocked_runs_with_newer_runs() {
+        let (_tmp, ctx, store) = open_store();
+        let blocked = insert_test_run(&store, "owner/name", 7, 500, 100);
+        store.block_run(blocked, "needs a decision").unwrap();
+        let active = insert_test_run(&store, "owner/name", 7, 500, 200);
+        store
+            .conn
+            .execute(
+                "UPDATE runs SET phase = 'blocked' WHERE id = ?1",
+                params![blocked],
+            )
+            .unwrap();
+        drop(store);
+
+        let reopened = Store::open(&ctx).unwrap();
+        assert_eq!(
+            reopened.get_run(blocked).unwrap().unwrap().phase,
+            PHASE_DONE
+        );
+        assert_eq!(
+            reopened
+                .list_unfinished_runs()
+                .unwrap()
+                .into_iter()
+                .map(|run| run.id)
+                .collect::<Vec<_>>(),
+            vec![active]
+        );
     }
 
     #[test]
