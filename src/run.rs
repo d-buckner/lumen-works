@@ -1610,6 +1610,16 @@ mod tests {
     }
 
     #[test]
+    fn run_shell_returns_child_exit_status_when_stdin_closes_early() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::with_state_dir(tmp.path().join("state"));
+        let log = RunLog::open(tmp.path().join("run.log")).unwrap();
+        let input = "x".repeat(1024 * 1024);
+        let result = run_shell(&ctx, &log, tmp.path(), "exit 3", 5, Some(&input)).unwrap();
+        assert_eq!(result.exit_code, 3);
+    }
+
+    #[test]
     fn lease_monitor_heartbeats_active_run() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = Ctx::with_state_dir(tmp.path().join("state"));

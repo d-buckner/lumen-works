@@ -159,7 +159,21 @@ Run one tick and wait for the run to stop. Confirm these results:
 - The PR review summary includes the risk reason.
 - The PR is open and not merged.
 
-Remove the `human-review` and `blocked` labels when you finish this check.
+A blocked run with an open PR keeps its worktree and branches. Close the test PR
+and remove the retained worktree and local branch before you continue:
+
+```sh
+timeout 30 gh pr close PR --repo OWNER/REPO --delete-branch
+timeout 30 git -C "$LUMEN_STATE_DIR/repos/OWNER/REPO" worktree list --porcelain
+timeout 30 git -C "$LUMEN_STATE_DIR/repos/OWNER/REPO" for-each-ref refs/heads/lumen/
+timeout 30 git -C "$LUMEN_STATE_DIR/repos/OWNER/REPO" worktree remove --force PATH
+timeout 30 git -C "$LUMEN_STATE_DIR/repos/OWNER/REPO" worktree prune
+timeout 30 git -C "$LUMEN_STATE_DIR/repos/OWNER/REPO" branch -D BRANCH
+```
+
+Use the path and branch printed by `worktree list --porcelain` and
+`for-each-ref refs/heads/lumen/`. Remove the `human-review` and `blocked`
+labels when you finish this check.
 
 ## 7. Test Attach and Nudge
 
@@ -188,6 +202,9 @@ timeout 30 lumen nudge ISSUE "use the existing helper" --json
 
 Confirm that `lumen nudge` returns `delivered: true` and that the run log
 contains a nudge record with the local user, timestamp, and text.
+
+Wait for the attach and nudge run to finish before you run the final cleanup
+check.
 
 ## 8. Test Post-Merge Base CI Failure
 
