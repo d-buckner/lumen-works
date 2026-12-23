@@ -4,10 +4,11 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
 use serde_json::Value;
@@ -52,7 +53,29 @@ if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
   if [ -f "$f" ]; then cat "$f"; else printf '[]\n'; fi
   exit 0
 fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  f="$root/prs-$key.json"
+  if [ -f "$f" ]; then cat "$f"; else printf '[]\n'; fi
+  exit 0
+fi
 if [ "$1" = "issue" ] && [ "$2" = "edit" ]; then
+  issue="$3"
+  if [ -f "$root/block_edit_$issue" ] && [ ! -f "$root/edit_blocked_$issue" ]; then
+    : > "$root/edit_blocked_$issue"
+    : > "$root/edit_started_$issue"
+    while [ -f "$root/block_edit_$issue" ]; do sleep 0.05; done
+  fi
+  if [ -f "$root/fail_edit" ]; then
+    printf 'label edit failed\n' >&2
+    exit 1
+  fi
+  printf '%s\n' "$*" >> "$root/gh_success.log"
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  if [ -f "$root/hold_issue_view" ]; then
+    while [ -f "$root/hold_issue_view" ]; do sleep 0.05; done
+  fi
   exit 0
 fi
 exit 0
@@ -1340,5 +1363,302 @@ fn cli_no_color_flag_and_env_remove_ansi_in_terminal() {
         !String::from_utf8_lossy(&env_color.stdout).contains('\x1b'),
         "NO_COLOR left ANSI: {:?}",
         String::from_utf8_lossy(&env_color.stdout)
+    );
+}
+
+const UPDATE_SYSTEMCTL_SCRIPT: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> '__ROOT__/systemctl.log'
+case "$*" in
+  *"stop"*"lumen.service"*|*"restart"*"lumen.service"*)
+    if [ -f '__ROOT__/service.pid' ]; then kill "$(cat '__ROOT__/service.pid')" 2>/dev/null || true; fi
+    ;;
+  *"start"*"lumen.service"*)
+    case "$*" in *" --no-block "*) ;; *) sleep 10 ;; esac
+    ;;
+esac
+exit 0
+"#;
+
+fn wait_until(mut check: impl FnMut() -> bool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if check() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    check()
+}
+
+fn process_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn wait_for_live_pid(path: &Path, timeout: Duration) -> Option<u32> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(pid) = fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+        {
+            if process_alive(pid) {
+                return Some(pid);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct ProcessGuard(Vec<u32>);
+
+impl ProcessGuard {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn track(&mut self, pid: u32) {
+        self.0.push(pid);
+    }
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            let _ = Command::new("kill")
+                .args(["-s", "KILL", "--", &format!("-{pid}")])
+                .output();
+            let _ = Command::new("kill")
+                .args(["-s", "KILL", "--", &pid.to_string()])
+                .output();
+        }
+    }
+}
+
+fn signal_group(pid: u32) {
+    let status = Command::new("kill")
+        .args(["-s", "TERM", "--", &format!("-{pid}")])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn interrupted_tick_during_claim_rolls_back_so_next_tick_starts_issue() {
+    let env = CliEnv::new();
+    {
+        let conn = env.db();
+        insert_repo(&conn, "owner/name", 1);
+    }
+    env.write_issues("owner/name", &[(1, "Task", "2024-01-01T00:00:00Z")]);
+    fs::write(env.root.join("block_edit_1"), "1").unwrap();
+    let tick = env
+        .command(&["run"])
+        .process_group(0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let tick_pid = tick.id();
+    assert!(wait_until(
+        || env.root.join("edit_started_1").exists(),
+        Duration::from_secs(5)
+    ));
+    fs::write(env.root.join("fail_edit"), "1").unwrap();
+    signal_group(tick_pid);
+    let output = tick.wait_with_output().unwrap();
+    assert!(output.status.success(), "interrupted tick failed");
+
+    let conn = env.db();
+    let run_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(run_count, 0, "interrupted claim left an orphan run row");
+    assert!(!env.log("gh_success.log").contains("issue edit 1"));
+
+    fs::remove_file(env.root.join("fail_edit")).unwrap();
+    fs::write(env.root.join("hold_issue_view"), "1").unwrap();
+    let next_tick = env
+        .command(&["run"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(next_tick.success(), "next tick failed: {next_tick:?}");
+    let run_id: i64 = conn
+        .query_row(
+            "SELECT id FROM runs WHERE repo = 'owner/name' AND issue = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let pid_path = env
+        .state
+        .join("runs")
+        .join(run_id.to_string())
+        .join("run.pid");
+    let pid = wait_for_live_pid(&pid_path, Duration::from_secs(5))
+        .expect("next tick did not start a live run-issue child");
+    let mut guard = ProcessGuard::new();
+    guard.track(pid);
+    let phase: String = conn
+        .query_row("SELECT phase FROM runs WHERE id = ?1", [run_id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(phase != "done" && phase != "blocked", "{phase}");
+    assert!(env.log("gh_success.log").contains(
+        "issue edit 1 --add-label working --remove-label ready,blocked --repo owner/name"
+    ));
+}
+
+#[test]
+fn service_restart_keeps_active_run_issue_children_and_claim_state_consistent() {
+    let env = CliEnv::new();
+    {
+        let conn = env.db();
+        insert_repo(&conn, "owner/name", 2);
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('global_max_concurrent', '2')",
+            [],
+        )
+        .unwrap();
+    }
+    env.write_issues(
+        "owner/name",
+        &[
+            (1, "First", "2024-01-01T00:00:00Z"),
+            (2, "Second", "2024-01-02T00:00:00Z"),
+        ],
+    );
+    fs::write(env.root.join("hold_issue_view"), "1").unwrap();
+    fs::write(env.root.join("block_edit_2"), "1").unwrap();
+    let tick = env
+        .command(&["run"])
+        .process_group(0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let tick_pid = tick.id();
+    assert!(wait_until(
+        || env.root.join("edit_started_2").exists(),
+        Duration::from_secs(5)
+    ));
+    let first_pid = wait_for_live_pid(&env.state.join("runs/1/run.pid"), Duration::from_secs(5))
+        .expect("first run-issue child did not start");
+    let mut guard = ProcessGuard::new();
+    guard.track(first_pid);
+    signal_group(tick_pid);
+    let output = tick.wait_with_output().unwrap();
+    assert!(output.status.success(), "restarted tick failed");
+    let second_pid = wait_for_live_pid(&env.state.join("runs/2/run.pid"), Duration::from_secs(5))
+        .expect("second run-issue child did not start");
+    guard.track(second_pid);
+    assert!(process_alive(first_pid), "active child died on restart");
+    assert!(
+        process_alive(second_pid),
+        "new child did not survive tick exit"
+    );
+
+    let conn = env.db();
+    let rows: Vec<(i64, String)> = conn
+        .prepare("SELECT issue, phase FROM runs ORDER BY issue")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for (issue, phase) in &rows {
+        assert!(
+            phase != "done" && phase != "blocked",
+            "issue {issue}: {phase}"
+        );
+    }
+    let success = env.log("gh_success.log");
+    assert_eq!(
+        success.lines().count(),
+        2,
+        "unexpected label edits: {success}"
+    );
+    for issue in [1, 2] {
+        let expected = format!(
+            "issue edit {issue} --add-label working --remove-label ready,blocked --repo owner/name"
+        );
+        assert!(success.lines().any(|line| line == expected), "{success}");
+    }
+}
+
+#[test]
+fn update_script_completes_during_active_tick_without_stopping_active_runs() {
+    let update_dir = tempfile::tempdir().unwrap();
+    let root = update_dir.path();
+    let script = root.join("update.sh");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("update.sh"),
+        &script,
+    )
+    .unwrap();
+    let home = root.join("home");
+    let bin = root.join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    write_script(&bin.join("git"), "#!/bin/sh\nexit 0\n");
+    write_script(
+        &bin.join("cargo"),
+        "#!/bin/sh\nmkdir -p target/release\nprintf '#!/bin/sh\\nexit 0\\n' > target/release/lumen\nchmod +x target/release/lumen\nexit 0\n",
+    );
+    write_script(&bin.join("install"), "#!/bin/sh\nexit 0\n");
+    write_script(
+        &bin.join("systemctl"),
+        &UPDATE_SYSTEMCTL_SCRIPT.replace("__ROOT__", &root.display().to_string()),
+    );
+
+    let active = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut guard = ProcessGuard::new();
+    guard.track(active.id());
+    fs::write(root.join("service.pid"), active.id().to_string()).unwrap();
+    let mut paths = vec![bin.as_os_str().to_os_string()];
+    if let Some(old) = env::var_os("PATH") {
+        paths.extend(env::split_paths(&old).map(|path| path.into_os_string()));
+    }
+    let output = Command::new("timeout")
+        .arg("2")
+        .arg("bash")
+        .arg(&script)
+        .env("PATH", env::join_paths(paths).unwrap())
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "update.sh did not complete during an active tick: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        process_alive(active.id()),
+        "update.sh stopped the active run"
+    );
+    let systemctl_log = fs::read_to_string(root.join("systemctl.log")).unwrap_or_default();
+    assert!(
+        systemctl_log.contains("--user restart lumen.timer"),
+        "{systemctl_log}"
+    );
+    assert!(
+        systemctl_log.contains("--user start --no-block lumen.service"),
+        "{systemctl_log}"
+    );
+    assert!(
+        !systemctl_log.contains("restart lumen.service") && !systemctl_log.contains("stop"),
+        "{systemctl_log}"
     );
 }

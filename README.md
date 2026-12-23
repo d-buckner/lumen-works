@@ -232,7 +232,7 @@ lumen status
 journalctl --user -u lumen.service
 ```
 
-The timer runs `lumen run` every minute. The service is `Type=oneshot` and runs the tick under `/usr/bin/timeout 60`. `KillMode=process` lets the spawned `lumen run-issue` children outlive the tick service. The scheduler `flock` inside `lumen run` prevents overlap between timer ticks and manual runs. There is no long-lived daemon.
+The timer runs `lumen run` every minute. The service is `Type=oneshot` and runs the tick under `/usr/bin/timeout 60`. `KillMode=process` lets `lumen run-issue` children keep running when the service restarts. The scheduler `flock` inside `lumen run` prevents overlap between timer ticks and manual runs. There is no long-lived daemon.
 
 ## Pause Sentinel
 

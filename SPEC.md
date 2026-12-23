@@ -689,9 +689,12 @@ The CLI and MCP test suite asserts parity: for each shared operation, a CLI
 Ship a user systemd service and timer file in the repository and document
 `systemctl --user enable --now`. The service runs `lumen run` under `timeout`,
 writes logs to journald, and sets an explicit PATH that includes each
-configured `agent_command`. Use a `flock` around each scheduler tick so a timer
-tick and a manual `lumen run` never overlap. The scheduler lock does not block
-per-run child processes. Each child run has its own timeout.
+configured `agent_command`. Set `KillMode=process` so active `run-issue`
+children survive a service restart. A tick that receives `SIGTERM` finishes or
+rolls back its current claim before it exits. Use a `flock` around each
+scheduler tick so a timer tick and a manual `lumen run` never overlap. The
+scheduler lock does not block per-run child processes. Each child run has its
+own timeout.
 
 Defaults, kept as constants in `config.rs` unless noted: poll 60s, lease 300s,
 heartbeat 30s, child timeout 3600s, review rounds 3. The only runtime setting is
