@@ -211,6 +211,18 @@ fn parse_verdict_detail(final_text: &str) -> Result<ReviewVerdict, String> {
         .find(|line| !line.is_empty())
         .ok_or_else(|| "final reviewer line is missing".to_string())?;
     let value: Value = serde_json::from_str(line)
+        .or_else(|line_err| {
+            for (idx, _) in final_text.match_indices('{').rev() {
+                let mut values =
+                    serde_json::Deserializer::from_str(&final_text[idx..]).into_iter::<Value>();
+                if let Some(Ok(candidate)) = values.next() {
+                    if candidate.get("verdict").and_then(Value::as_str).is_some() {
+                        return Ok(candidate);
+                    }
+                }
+            }
+            Err(line_err)
+        })
         .map_err(|e| format!("final reviewer line is not valid JSON: {e}"))?;
     let object = value
         .as_object()
@@ -1296,6 +1308,22 @@ mod tests {
         assert_eq!(question.options, vec!["A".to_string(), "B".to_string()]);
         assert_eq!(question.recommended, 1);
         assert_eq!(question.to_agent_question().recommended, 1);
+    }
+
+    #[test]
+    fn parse_verdict_extracts_json_after_prose_or_fence() {
+        let findings = parse_verdict(
+            "Reviewed the diff and tests. ```json {\"verdict\":\"findings\",\"findings\":[{\"severity\":\"major\",\"path\":\"src/lib.rs\",\"line\":2,\"note\":\"gap\",\"fix\":\"close it\"}],\"question\":null}",
+        )
+        .unwrap();
+        assert_eq!(findings.verdict, Verdict::Findings);
+        assert_eq!(findings.findings.len(), 1);
+
+        let pass = parse_verdict(
+            "All checks pass.\n\n```json\n{\n  \"verdict\": \"pass\",\n  \"findings\": [],\n  \"question\": null\n}\n```",
+        )
+        .unwrap();
+        assert_eq!(pass.verdict, Verdict::Pass);
     }
 
     #[test]
