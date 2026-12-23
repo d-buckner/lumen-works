@@ -18,6 +18,7 @@ use crate::config::{
 use crate::error::LumenError;
 use crate::git;
 use crate::github;
+use crate::merge;
 use crate::store::{Repo, Run, Store};
 
 const LABEL_RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -145,6 +146,7 @@ fn prune_stale_work(ctx: &Ctx, store: &Store, repos: &[Repo]) -> Result<(), Lume
     for run in store.list_unfinished_runs()? {
         if is_active_phase(&run.phase) || run.phase == PHASE_BLOCKED {
             keep_paths.push(ctx.worktree_path(&run.repo, run.issue, run.id)?);
+            keep_paths.push(merge::merge_worktree_path(ctx, &run.repo, run.id)?);
             keep_branches.push(run.branch);
         }
     }
