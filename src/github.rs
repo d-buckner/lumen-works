@@ -162,7 +162,7 @@ pub fn auth_status() -> Result<(), LumenError> {
 }
 
 pub fn default_branch(repo: &str) -> Result<String, LumenError> {
-    let out = gh_ok(&["repo", "view", "--json", "defaultBranchRef"], Some(repo))?;
+    let out = gh_ok(&["repo", "view", repo, "--json", "defaultBranchRef"], None)?;
     let view: RawRepoView = parse_json("gh repo view", &out.stdout)?;
     let name = view
         .default_branch_ref
