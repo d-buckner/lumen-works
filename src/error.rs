@@ -44,7 +44,13 @@ impl LumenError {
             | LumenError::Runtime(m)
             | LumenError::Blocked(m)
             | LumenError::NotFound(m) => m.clone(),
-            LumenError::CommandFailed { program, args, stderr, code, .. } => {
+            LumenError::CommandFailed {
+                program,
+                args,
+                stderr,
+                code,
+                ..
+            } => {
                 let cmd = if args.is_empty() {
                     program.clone()
                 } else {

@@ -37,7 +37,12 @@ pub const PHASE_DONE: &str = "done";
 pub const PHASE_BLOCKED: &str = "blocked";
 
 pub const ACTIVE_PHASES: [&str; 7] = [
-    PHASE_CLAIM, PHASE_PREPARE, PHASE_IMPLEMENT, PHASE_PR, PHASE_REVIEW, PHASE_FIX,
+    PHASE_CLAIM,
+    PHASE_PREPARE,
+    PHASE_IMPLEMENT,
+    PHASE_PR,
+    PHASE_REVIEW,
+    PHASE_FIX,
     PHASE_MERGE,
 ];
 
@@ -49,8 +54,15 @@ pub fn is_active_phase(phase: &str) -> bool {
 
 pub fn valid_phases() -> &'static [&'static str] {
     &[
-        PHASE_CLAIM, PHASE_PREPARE, PHASE_IMPLEMENT, PHASE_PR, PHASE_REVIEW, PHASE_FIX,
-        PHASE_MERGE, PHASE_DONE, PHASE_BLOCKED,
+        PHASE_CLAIM,
+        PHASE_PREPARE,
+        PHASE_IMPLEMENT,
+        PHASE_PR,
+        PHASE_REVIEW,
+        PHASE_FIX,
+        PHASE_MERGE,
+        PHASE_DONE,
+        PHASE_BLOCKED,
     ]
 }
 
@@ -73,40 +85,85 @@ impl Ctx {
             },
         };
         let lumen_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lumen"));
-        Self { state_dir, lumen_bin }
+        Self {
+            state_dir,
+            lumen_bin,
+        }
     }
 
     pub fn with_state_dir(state_dir: impl Into<PathBuf>) -> Self {
         let lumen_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lumen"));
-        Self { state_dir: state_dir.into(), lumen_bin }
+        Self {
+            state_dir: state_dir.into(),
+            lumen_bin,
+        }
     }
 
-    pub fn with_state_dir_and_bin(state_dir: impl Into<PathBuf>, lumen_bin: impl Into<PathBuf>) -> Self {
-        Self { state_dir: state_dir.into(), lumen_bin: lumen_bin.into() }
+    pub fn with_state_dir_and_bin(
+        state_dir: impl Into<PathBuf>,
+        lumen_bin: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            state_dir: state_dir.into(),
+            lumen_bin: lumen_bin.into(),
+        }
     }
 
-    pub fn db_path(&self) -> PathBuf { self.state_dir.join("lumen.db") }
-    pub fn state_log_path(&self) -> PathBuf { self.state_dir.join("state.log") }
-    pub fn paused_path(&self) -> PathBuf { self.state_dir.join("queue.paused") }
-    pub fn runs_dir(&self) -> PathBuf { self.state_dir.join("runs") }
-    pub fn run_dir(&self, run_id: i64) -> PathBuf { self.runs_dir().join(run_id.to_string()) }
-    pub fn plan_path(&self, run_id: i64) -> PathBuf { self.run_dir(run_id).join("plan.md") }
-    pub fn log_path(&self, run_id: i64) -> PathBuf { self.run_dir(run_id).join("run.log") }
-    pub fn session_dir(&self, run_id: i64) -> PathBuf { self.run_dir(run_id).join("session") }
-    pub fn socket_path(&self, run_id: i64) -> PathBuf { self.run_dir(run_id).join("agent.sock") }
-    pub fn pid_path(&self, run_id: i64) -> PathBuf { self.run_dir(run_id).join("run.pid") }
-    pub fn worktrees_dir(&self) -> PathBuf { self.state_dir.join("worktrees") }
-    pub fn locks_dir(&self) -> PathBuf { self.state_dir.join("locks") }
-    pub fn scheduler_lock_path(&self) -> PathBuf { self.locks_dir().join("scheduler.lock") }
+    pub fn db_path(&self) -> PathBuf {
+        self.state_dir.join("lumen.db")
+    }
+    pub fn state_log_path(&self) -> PathBuf {
+        self.state_dir.join("state.log")
+    }
+    pub fn paused_path(&self) -> PathBuf {
+        self.state_dir.join("queue.paused")
+    }
+    pub fn runs_dir(&self) -> PathBuf {
+        self.state_dir.join("runs")
+    }
+    pub fn run_dir(&self, run_id: i64) -> PathBuf {
+        self.runs_dir().join(run_id.to_string())
+    }
+    pub fn plan_path(&self, run_id: i64) -> PathBuf {
+        self.run_dir(run_id).join("plan.md")
+    }
+    pub fn log_path(&self, run_id: i64) -> PathBuf {
+        self.run_dir(run_id).join("run.log")
+    }
+    pub fn session_dir(&self, run_id: i64) -> PathBuf {
+        self.run_dir(run_id).join("session")
+    }
+    pub fn socket_path(&self, run_id: i64) -> PathBuf {
+        self.run_dir(run_id).join("agent.sock")
+    }
+    pub fn pid_path(&self, run_id: i64) -> PathBuf {
+        self.run_dir(run_id).join("run.pid")
+    }
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.state_dir.join("worktrees")
+    }
+    pub fn locks_dir(&self) -> PathBuf {
+        self.state_dir.join("locks")
+    }
+    pub fn scheduler_lock_path(&self) -> PathBuf {
+        self.locks_dir().join("scheduler.lock")
+    }
 
     pub fn repo_dir(&self, repo: &str) -> Result<PathBuf, LumenError> {
         let (owner, name) = parse_repo_name(repo)?;
         Ok(self.state_dir.join("repos").join(owner).join(name))
     }
 
-    pub fn worktree_path(&self, repo: &str, issue: i64, run_id: i64) -> Result<PathBuf, LumenError> {
+    pub fn worktree_path(
+        &self,
+        repo: &str,
+        issue: i64,
+        run_id: i64,
+    ) -> Result<PathBuf, LumenError> {
         let (owner, name) = parse_repo_name(repo)?;
-        Ok(self.worktrees_dir().join(format!("{owner}__{name}-{issue}-{run_id}")))
+        Ok(self
+            .worktrees_dir()
+            .join(format!("{owner}__{name}-{issue}-{run_id}")))
     }
 
     pub fn merge_lock_path(&self, repo: &str) -> Result<PathBuf, LumenError> {
@@ -129,9 +186,11 @@ pub fn parse_repo_name(repo: &str) -> Result<(&str, &str), LumenError> {
     let mut parts = repo.split('/');
     let (owner, name) = match (parts.next(), parts.next(), parts.next()) {
         (Some(o), Some(n), None) if valid_name_part(o) && valid_name_part(n) => (o, n),
-        _ => return Err(LumenError::Usage(format!(
-            "repository '{repo}' must have the form owner/name"
-        ))),
+        _ => {
+            return Err(LumenError::Usage(format!(
+                "repository '{repo}' must have the form owner/name"
+            )))
+        }
     };
     Ok((owner, name))
 }
@@ -180,7 +239,15 @@ mod tests {
 
     #[test]
     fn active_phase_predicate() {
-        for p in ["claim", "prepare", "implement", "pr", "review", "fix", "merge"] {
+        for p in [
+            "claim",
+            "prepare",
+            "implement",
+            "pr",
+            "review",
+            "fix",
+            "merge",
+        ] {
             assert!(is_active_phase(p), "{p} must be active");
         }
         assert!(!is_active_phase("done"));
@@ -201,18 +268,32 @@ mod tests {
         assert_eq!(ctx.session_dir(7), tmp.path().join("runs/7/session"));
         assert_eq!(ctx.socket_path(7), tmp.path().join("runs/7/agent.sock"));
         assert_eq!(ctx.pid_path(7), tmp.path().join("runs/7/run.pid"));
-        assert_eq!(ctx.worktree_path("a/b", 2, 9).unwrap(), tmp.path().join("worktrees/a__b-2-9"));
-        assert_eq!(ctx.scheduler_lock_path(), tmp.path().join("locks/scheduler.lock"));
-        assert_eq!(ctx.merge_lock_path("a/b").unwrap(), tmp.path().join("locks/merge-a__b.lock"));
+        assert_eq!(
+            ctx.worktree_path("a/b", 2, 9).unwrap(),
+            tmp.path().join("worktrees/a__b-2-9")
+        );
+        assert_eq!(
+            ctx.scheduler_lock_path(),
+            tmp.path().join("locks/scheduler.lock")
+        );
+        assert_eq!(
+            ctx.merge_lock_path("a/b").unwrap(),
+            tmp.path().join("locks/merge-a__b.lock")
+        );
     }
 
     #[test]
     fn repo_name_validation() {
         assert!(valid_repo_name("owner/name"));
-        for bad in ["owner", "owner/", "/name", "a/b/c", "a b/c", "a/..", "../x", "a\\b/c"] {
+        for bad in [
+            "owner", "owner/", "/name", "a/b/c", "a b/c", "a/..", "../x", "a\\b/c",
+        ] {
             assert!(!valid_repo_name(bad), "{bad} should be invalid");
         }
-        assert!(matches!(Ctx::with_state_dir("/tmp/x").repo_dir("bad"), Err(LumenError::Usage(_))));
+        assert!(matches!(
+            Ctx::with_state_dir("/tmp/x").repo_dir("bad"),
+            Err(LumenError::Usage(_))
+        ));
     }
 
     #[test]
@@ -221,9 +302,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = Ctx::with_state_dir(tmp.path().join("state"));
         ctx.ensure_run_dir(3).unwrap();
-        let mode = std::fs::metadata(ctx.run_dir(3)).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(ctx.run_dir(3))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o700);
-        let mode = std::fs::metadata(tmp.path().join("state")).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(tmp.path().join("state"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o700);
     }
 

@@ -17,7 +17,10 @@ mod store;
 use lexopt::prelude::*;
 
 const COMMANDS: &[(&str, &str)] = &[
-    ("repo add", "lumen repo add owner/name --validate './scripts/validate'"),
+    (
+        "repo add",
+        "lumen repo add owner/name --validate './scripts/validate'",
+    ),
     ("repo set", "lumen repo set owner/name max_concurrent 2"),
     ("config set", "lumen config set global_max_concurrent 2"),
     ("run", "lumen run"),
