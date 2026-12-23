@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::write_jsonl_line;
 use crate::config::{
     ensure_private_dir, is_active_phase, parse_repo_name, Ctx, LABEL_BLOCKED, LABEL_HUMAN_REVIEW,
-    LABEL_WORKING, SETTING_GLOBAL_MAX_CONCURRENT,
+    LABEL_WORKING, PHASE_BLOCKED, SETTING_GLOBAL_MAX_CONCURRENT,
 };
 use crate::error::LumenError;
 use crate::git;
@@ -518,12 +518,20 @@ pub fn status(ctx: &Ctx, filter: StatusFilter) -> Result<StatusReport, LumenErro
             .then_with(|| a.repo.cmp(&b.repo))
             .then_with(|| a.issue.cmp(&b.issue))
     });
+    let queued: HashSet<(String, i64)> = queue
+        .iter()
+        .map(|item| (item.repo.clone(), item.issue))
+        .collect();
 
     let runs = if let Some(issue) = filter.issue {
         let mut runs = Vec::new();
         if let Some(scope) = &scope_repo {
             if let Some(run) = store.latest_run(scope, issue)? {
-                runs.push(run_status(&run, now));
+                let hidden =
+                    run.phase == PHASE_BLOCKED && queued.contains(&(run.repo.clone(), run.issue));
+                if !hidden {
+                    runs.push(run_status(&run, now));
+                }
             }
         }
         runs
@@ -534,6 +542,11 @@ pub fn status(ctx: &Ctx, filter: StatusFilter) -> Result<StatusReport, LumenErro
                 if &run.repo != scope {
                     continue;
                 }
+            }
+            let hidden =
+                run.phase == PHASE_BLOCKED && queued.contains(&(run.repo.clone(), run.issue));
+            if hidden {
+                continue;
             }
             runs.push(run_status(&run, now));
         }
@@ -2074,6 +2087,27 @@ done
         )
         .unwrap_err();
         assert!(matches!(status_missing, LumenError::NotFound(_)));
+    }
+
+    #[test]
+    fn status_hides_blocked_run_for_queued_ready_issue() {
+        let env = FakeEnv::new();
+        let ctx = env.ctx();
+        let store = Store::open(&ctx).unwrap();
+        insert_repo(&store, "owner/name", None);
+        let blocked = insert_run(&store, "owner/name", 1, "lumen/issue-1-work", 500, 100);
+        store.set_run_pr_number(blocked, 42).unwrap();
+        store.block_run(blocked, "needs retry").unwrap();
+        env.write_issues(
+            "owner/name",
+            &[(1, "Requeued issue", "2026-01-01T00:00:00Z")],
+        );
+
+        let report = status(&ctx, StatusFilter::default()).unwrap();
+
+        assert_eq!(report.queue.len(), 1);
+        assert_eq!(report.queue[0].issue, 1);
+        assert!(report.runs.is_empty(), "{:?}", report.runs);
     }
 
     #[test]
