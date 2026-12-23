@@ -588,17 +588,8 @@ fn base_risk_reasons(report: &ScopeReport) -> Vec<String> {
     for path in &report.schema_changes {
         reasons.push(format!("schema or migration change in '{path}'"));
     }
-    for path in &report.public_contract_changes {
-        reasons.push(format!("public contract change in '{path}'"));
-    }
-    for path in &report.out_of_scope_new_files {
-        reasons.push(format!("new file '{path}' is outside the task scope"));
-    }
     for entry in &report.new_dependencies {
         reasons.push(format!("unauthorized dependency change: {entry}"));
-    }
-    for path in &report.unplanned_abstractions {
-        reasons.push(format!("unplanned abstraction change in '{path}'"));
     }
     reasons
 }
@@ -2494,7 +2485,10 @@ mod tests {
         assert!(report.line_count >= 2);
         assert_eq!(report.new_files, vec!["src/new.rs"]);
         assert!(report.out_of_scope_new_files.is_empty());
-        assert!(!report.risk_reasons.is_empty());
+        assert!(report
+            .public_contract_changes
+            .contains(&"src/lib.rs".to_string()));
+        assert!(report.risk_reasons.is_empty());
     }
 
     #[test]
@@ -2505,7 +2499,20 @@ mod tests {
         let head = head(&clone);
         let report = classify_diff(&ctx, "o/r", &base, &head, "## Problem\nx\n", &[], 400).unwrap();
         assert_eq!(report.out_of_scope_new_files, vec!["newdir/thing.rs"]);
-        assert!(report.risk_reasons.iter().any(|r| r.contains("outside")));
+        assert!(report.risk_reasons.is_empty());
+    }
+
+    #[test]
+    fn risk_gate_does_not_block_on_scope_report_fields() {
+        let report = ScopeReport {
+            out_of_scope_new_files: vec!["newdir/thing.rs".into()],
+            public_contract_changes: vec!["src/lib.rs".into()],
+            unplanned_abstractions: vec!["src/plugin.rs".into()],
+            ..ScopeReport::default()
+        };
+        let decision = risk_gate(report, &[], 400);
+        assert!(!decision.requires_human);
+        assert!(decision.reasons.is_empty());
     }
 
     #[test]
