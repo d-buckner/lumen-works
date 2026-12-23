@@ -1,6 +1,6 @@
 # Lumen Works
 
-Lumen Works is a simple local worker and a lights-on software factory. It watches GitHub issues with a `ready` label and turns each issue into a reviewed, merged pull request.
+Lumen Works is a simple lights-on software factory. It watches GitHub issues with a `ready` label and turns each issue into a reviewed, merged pull request.
 
 ## What Lumen Works Does
 
