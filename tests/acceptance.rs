@@ -58,7 +58,7 @@ fn acceptance_01_repo_onboarding_and_doctor() {
     assert_eq!(summary["base_branch"], "main");
     assert_eq!(
         summary["labels_created"],
-        json!(["ready", "working", "blocked", "human-review"])
+        json!(["ready", "working", "review", "blocked", "human-review"])
     );
     assert!(summary["issue_template_note"]
         .as_str()
@@ -66,13 +66,24 @@ fn acceptance_01_repo_onboarding_and_doctor() {
         .contains("issue template matches the task contract"));
     let clone = env.clone_path("o/r");
     assert!(clone.is_dir(), "clone missing at {}", clone.display());
-    assert_eq!(env.count_gh_calls("label create"), 4);
+    assert_eq!(env.count_gh_calls("label create"), 5);
+
+    let (status_code, status) = env.run_json(&["status", "--json"]);
+    assert_eq!(status_code, 0, "status failed: {status}");
+    assert_eq!(status["repos"][0]["name"], "o/r");
 
     let (code, doctor) = env.run_json(&["doctor", "--json"]);
     assert_eq!(code, 0, "doctor report: {doctor}");
     assert_eq!(doctor["ok"], true);
-    for check in doctor["checks"].as_array().unwrap() {
+    let checks = doctor["checks"].as_array().unwrap();
+    for check in checks {
         assert_eq!(check["ok"], true, "doctor check failed: {check}");
+    }
+    for name in ["repo o/r clone", "repo o/r labels"] {
+        assert!(
+            checks.iter().any(|check| check["name"] == name),
+            "doctor missing {name}: {checks:?}"
+        );
     }
 }
 

@@ -29,7 +29,9 @@ timeout 300 cargo build --release
 install -Dm755 target/release/lumen "$HOME/.local/bin/lumen"
 ```
 
-Make sure the agent command works. The default is `pi`.
+Make sure the agent command works. The default is `pi`. The onboarding
+command below sets `--agent-command pi`. Replace `pi` with another executable
+if your agent command differs.
 
 ```sh
 timeout 30 pi --help
@@ -44,14 +46,15 @@ export LUMEN_STATE_DIR="$HOME/.local/state/lumen-acceptance"
 ## 3. Onboard the Repository
 
 ```sh
-timeout 120 lumen repo add OWNER/REPO --validate './validate.sh' --high-risk-path auth/ --json
+timeout 120 lumen repo add OWNER/REPO --validate './validate.sh' --agent-command pi --high-risk-path auth/ --json
 timeout 30 lumen doctor --json
 ```
 
 Confirm these results:
 
-- `labels_created` lists `ready`, `working`, `blocked`, and `human-review`, or
-  the labels already exist in the repository.
+- `labels_created` lists `ready`, `working`, `review`, `blocked`, and
+  `human-review`, or the labels already exist in the repository.
+- `agent_command` is `pi`, or the agent command you configured.
 - The clone path exists under `$LUMEN_STATE_DIR/repos/OWNER/REPO`.
 - `issue_template_note` reports whether a matching issue template exists.
 - `doctor` returns exit code 0 and `ok: true`.
