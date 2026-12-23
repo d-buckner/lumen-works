@@ -2063,8 +2063,10 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::mpsc;
+    use std::sync::MutexGuard;
 
     struct FakeGh {
+        _guard: MutexGuard<'static, ()>,
         _dir: tempfile::TempDir,
         log_path: PathBuf,
         original_path: Option<OsString>,
@@ -2072,6 +2074,7 @@ mod tests {
 
     impl FakeGh {
         fn new(body: &str) -> Self {
+            let guard = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let original_path = std::env::var_os("PATH");
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
@@ -2094,6 +2097,7 @@ mod tests {
             }
             std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
             Self {
+                _guard: guard,
                 _dir: dir,
                 log_path,
                 original_path,
@@ -2367,6 +2371,9 @@ mod tests {
     }
 
     fn git(cwd: &Path, args: &[&str]) {
+        let _guard = crate::test_support::PATH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let out = Command::new("git")
             .args(args)
             .current_dir(cwd)
@@ -2394,14 +2401,17 @@ mod tests {
         fs::write(clone.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
         git(&clone, &["add", "."]);
         git(&clone, &["commit", "-q", "-m", "initial"]);
-        let base = String::from_utf8(
+        let base = String::from_utf8({
+            let _guard = crate::test_support::PATH_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             Command::new("git")
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&clone)
                 .output()
                 .unwrap()
-                .stdout,
-        )
+                .stdout
+        })
         .unwrap();
         (tmp, ctx, base.trim().to_string())
     }
@@ -2419,6 +2429,9 @@ mod tests {
     }
 
     fn head(clone: &Path) -> String {
+        let _guard = crate::test_support::PATH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         String::from_utf8(
             Command::new("git")
                 .args(["rev-parse", "HEAD"])
@@ -2459,7 +2472,6 @@ mod tests {
 
     #[test]
     fn classify_changed_new_and_out_of_scope_files() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tmp, ctx, base) = setup_repo();
         let clone = tmp.path().join("repos/o/r");
         commit_change(
@@ -2484,7 +2496,6 @@ mod tests {
 
     #[test]
     fn classify_out_of_scope_new_file_without_files_section() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tmp, ctx, base) = setup_repo();
         let clone = tmp.path().join("repos/o/r");
         commit_change(&clone, &[("newdir/thing.rs", "fn x() {}\n")]);
@@ -2496,7 +2507,6 @@ mod tests {
 
     #[test]
     fn classify_dependencies_authorized_and_unauthorized() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tmp, ctx, base) = setup_repo();
         let clone = tmp.path().join("repos/o/r");
         commit_change(
@@ -2518,7 +2528,6 @@ mod tests {
 
     #[test]
     fn classify_high_risk_schema_public_and_abstractions() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tmp, ctx, base) = setup_repo();
         let clone = tmp.path().join("repos/o/r");
         commit_change(
@@ -2628,7 +2637,6 @@ mod tests {
 
     #[test]
     fn second_run_rechecks_new_base_and_reruns_checks_after_lock() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let remote_repo = setup_remote_repo_with(
             "test -f base.txt && test -f base2.txt && test -f branch.txt",
             None,
@@ -2693,7 +2701,6 @@ mod tests {
 
     #[test]
     fn branch_behind_base_is_rebased_force_pushed_and_updates_head() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let remote_repo = setup_remote_repo();
         let RemoteRepo {
             _tmp,
@@ -2754,7 +2761,6 @@ mod tests {
 
     #[test]
     fn rebase_conflict_returns_output_and_retries_after_resolution() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let remote_repo = setup_remote_repo();
         let RemoteRepo {
             _tmp,
@@ -2841,7 +2847,6 @@ mod tests {
 
     #[test]
     fn base_checks_retry_transient_failures_with_bound() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let log = RunLog::open(tmp.path().join("run.log")).unwrap();
         let counter = tmp.path().join("base.count");
@@ -2876,7 +2881,6 @@ mod tests {
 
     #[test]
     fn pr_checks_wait_pending_and_report_failures() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let log = RunLog::open(tmp.path().join("run.log")).unwrap();
         let counter = tmp.path().join("checks.count");
@@ -2939,7 +2943,6 @@ mod tests {
 
     #[test]
     fn pr_checks_retry_transient_failures_with_bound() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let log = RunLog::open(tmp.path().join("run.log")).unwrap();
         let counter = tmp.path().join("calls.count");
@@ -2970,7 +2973,6 @@ mod tests {
 
     #[test]
     fn merged_tree_checks_run_validation_and_base_push_checks_then_cleanup() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let out_dir = tempfile::tempdir().unwrap();
         let check_log = out_dir.path().join("checks.log");
         let validate = format!(
@@ -3016,7 +3018,6 @@ mod tests {
 
     #[test]
     fn merged_tree_checks_report_failures_and_remove_worktree() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let out_dir = tempfile::tempdir().unwrap();
         let check_log = out_dir.path().join("checks.log");
         let validate = "echo validation failed >&2; exit 7";
@@ -3083,7 +3084,6 @@ mod tests {
 
     #[test]
     fn merge_gate_checks_pr_state_head_and_review_marker() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let log = RunLog::open(tmp.path().join("run.log")).unwrap();
         let run = sample_run(7, "head1", 42);
@@ -3223,7 +3223,6 @@ mod tests {
 
     #[test]
     fn risk_gate_blocks_high_risk_path_for_human_review() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tmp, ctx, store, run_id, script) = risk_gate_fixture(
             &["working"],
             &[("src/auth/login.rs", "fn login() {}\n")],
@@ -3262,7 +3261,6 @@ mod tests {
 
     #[test]
     fn risk_gate_blocks_security_label_for_human_review() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tmp, ctx, store, run_id, script) = risk_gate_fixture(
             &["working", "security"],
             &[("src/lib.rs", "pub fn base() {}\nfn helper() {}\n")],
@@ -3286,7 +3284,6 @@ mod tests {
 
     #[test]
     fn risk_gate_allows_low_risk_change() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tmp, ctx, store, run_id, script) = risk_gate_fixture(
             &["working"],
             &[("src/lib.rs", "pub fn base() {}\nfn helper() {}\n")],
@@ -3305,7 +3302,6 @@ mod tests {
 
     #[test]
     fn squash_merge_returns_merge_commit_without_touching_base() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let remote_repo = setup_remote_repo();
         let RemoteRepo {
             _tmp,
@@ -3336,7 +3332,6 @@ mod tests {
 
     #[test]
     fn post_merge_base_ci_failure_pauses_queue_and_opens_one_issue() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let ctx = Ctx::with_state_dir(tmp.path().join("state"));
         let log = RunLog::open(tmp.path().join("run.log")).unwrap();
@@ -3451,7 +3446,6 @@ mod tests {
 
     #[test]
     fn post_merge_base_ci_timeout_pauses_and_no_checks_pass() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let ctx = Ctx::with_state_dir(tmp.path().join("state"));
         let log = RunLog::open(tmp.path().join("run.log")).unwrap();
@@ -3511,7 +3505,6 @@ mod tests {
 
     #[test]
     fn closeout_removes_labels_worktree_branches_socket_pid_and_is_idempotent() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let remote_repo = setup_remote_repo();
         let RemoteRepo {
             _tmp,
@@ -3703,7 +3696,6 @@ mod tests {
 
     #[test]
     fn ten_deliveries_leave_zero_lumen_worktrees_or_branches() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let remote_repo = setup_remote_repo();
         let RemoteRepo {
             _tmp,
@@ -3775,7 +3767,6 @@ mod tests {
 
     #[test]
     fn cleanup_keeps_active_and_blocked_pr_runs_and_cleans_stale() {
-        let _lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let remote_repo = setup_remote_repo();
         let RemoteRepo {
             _tmp,
