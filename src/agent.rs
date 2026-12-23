@@ -45,7 +45,9 @@ impl std::error::Error for FrameError {}
 
 pub fn read_jsonl_line<R: BufRead>(reader: &mut R) -> Result<Option<String>, FrameError> {
     let mut bytes = Vec::new();
-    let count = reader.read_until(b'\n', &mut bytes).map_err(FrameError::Io)?;
+    let count = reader
+        .read_until(b'\n', &mut bytes)
+        .map_err(FrameError::Io)?;
     if count == 0 {
         return Ok(None);
     }
@@ -117,10 +119,7 @@ impl RunLog {
             .mode(0o600)
             .open(&path)
             .map_err(|e| {
-                LumenError::Runtime(format!(
-                    "could not open run log '{}': {e}",
-                    path.display()
-                ))
+                LumenError::Runtime(format!("could not open run log '{}': {e}", path.display()))
             })?;
         Ok(Self {
             file: Arc::new(Mutex::new(file)),
@@ -204,9 +203,10 @@ impl AgentWriter {
     }
 
     pub fn write_line(&self, line: &str) -> Result<(), LumenError> {
-        let mut guard = self.stdin.lock().map_err(|_| {
-            LumenError::Runtime("Pi command writer lock is poisoned".to_string())
-        })?;
+        let mut guard = self
+            .stdin
+            .lock()
+            .map_err(|_| LumenError::Runtime("Pi command writer lock is poisoned".to_string()))?;
         let stdin = guard
             .as_mut()
             .ok_or_else(|| LumenError::Runtime("Pi stdin is closed".to_string()))?;
@@ -351,15 +351,18 @@ impl AgentSession {
             ))
         })?;
 
-        let stdin = child.stdin.take().ok_or_else(|| {
-            LumenError::Runtime("agent stdin was not captured".to_string())
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            LumenError::Runtime("agent stdout was not captured".to_string())
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            LumenError::Runtime("agent stderr was not captured".to_string())
-        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| LumenError::Runtime("agent stdin was not captured".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| LumenError::Runtime("agent stdout was not captured".to_string()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| LumenError::Runtime("agent stderr was not captured".to_string()))?;
 
         let writer = AgentWriter::new(stdin);
         let shared = Arc::new(Shared::new());
@@ -427,9 +430,7 @@ impl AgentSession {
         let data = response
             .get("data")
             .and_then(Value::as_object)
-            .ok_or_else(|| {
-                LumenError::Runtime("Pi get_state response has no data".to_string())
-            })?;
+            .ok_or_else(|| LumenError::Runtime("Pi get_state response has no data".to_string()))?;
         let session_id = data
             .get("sessionId")
             .and_then(Value::as_str)
@@ -512,8 +513,9 @@ impl AgentSession {
             Ok(result) => return Ok(result),
             Err(err) => err.message(),
         };
-        self.log
-            .decision(&format!("invalid agent result: {first_error}; sending correction prompt"));
+        self.log.decision(&format!(
+            "invalid agent result: {first_error}; sending correction prompt"
+        ));
         let correction = build_result_correction_prompt();
         let second_text = self.run_turn(&correction, timeout)?;
         match parse_agent_result(&second_text) {
@@ -603,15 +605,15 @@ impl AgentSession {
     fn join_threads(&self) -> Result<(), LumenError> {
         let stdout_handle = self.stdout_thread.lock().unwrap().take();
         if let Some(handle) = stdout_handle {
-            handle.join().map_err(|_| {
-                LumenError::Runtime("Pi stdout reader thread panicked".to_string())
-            })?;
+            handle
+                .join()
+                .map_err(|_| LumenError::Runtime("Pi stdout reader thread panicked".to_string()))?;
         }
         let stderr_handle = self.stderr_thread.lock().unwrap().take();
         if let Some(handle) = stderr_handle {
-            handle.join().map_err(|_| {
-                LumenError::Runtime("Pi stderr reader thread panicked".to_string())
-            })?;
+            handle
+                .join()
+                .map_err(|_| LumenError::Runtime("Pi stderr reader thread panicked".to_string()))?;
         }
         Ok(())
     }
@@ -625,7 +627,11 @@ impl AgentSession {
         }
         let id = self.shared.next_command_id();
         let (sender, receiver) = mpsc::channel();
-        self.shared.pending.lock().unwrap().insert(id.clone(), sender);
+        self.shared
+            .pending
+            .lock()
+            .unwrap()
+            .insert(id.clone(), sender);
 
         let mut record = match fields {
             Value::Object(map) => Value::Object(map),
@@ -928,19 +934,17 @@ fn parse_agent_result_value(value: &Value) -> Result<AgentResult, LumenError> {
                 Some(Value::Array(items)) => {
                     let mut out = Vec::new();
                     for item in items {
-                        let path = item
-                            .as_str()
-                            .filter(|s| !s.trim().is_empty())
-                            .ok_or_else(|| {
-                                invalid_result("screenshots must contain non-empty strings")
-                            })?;
+                        let path =
+                            item.as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .ok_or_else(|| {
+                                    invalid_result("screenshots must contain non-empty strings")
+                                })?;
                         out.push(path.to_string());
                     }
                     out
                 }
-                Some(_) => {
-                    return Err(invalid_result("screenshots must be an array of strings"))
-                }
+                Some(_) => return Err(invalid_result("screenshots must be an array of strings")),
             };
             Ok(AgentResult::Done {
                 summary: summary.to_string(),
@@ -970,9 +974,7 @@ fn parse_agent_result_value(value: &Value) -> Result<AgentResult, LumenError> {
                 proposed_split: proposed_split.to_string(),
             })
         }
-        other => Err(invalid_result(&format!(
-            "unknown result status '{other}'"
-        ))),
+        other => Err(invalid_result(&format!("unknown result status '{other}'"))),
     }
 }
 
@@ -1154,16 +1156,34 @@ mod tests {
     #[test]
     fn jsonl_framing_splits_on_lf_strips_cr_and_rejects_bad_utf8() {
         let mut reader = Cursor::new(b"first\nsecond\r\nwith\rcr\nlast".to_vec());
-        assert_eq!(read_jsonl_line(&mut reader).unwrap().as_deref(), Some("first"));
-        assert_eq!(read_jsonl_line(&mut reader).unwrap().as_deref(), Some("second"));
-        assert_eq!(read_jsonl_line(&mut reader).unwrap().as_deref(), Some("with\rcr"));
-        assert_eq!(read_jsonl_line(&mut reader).unwrap().as_deref(), Some("last"));
+        assert_eq!(
+            read_jsonl_line(&mut reader).unwrap().as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            read_jsonl_line(&mut reader).unwrap().as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            read_jsonl_line(&mut reader).unwrap().as_deref(),
+            Some("with\rcr")
+        );
+        assert_eq!(
+            read_jsonl_line(&mut reader).unwrap().as_deref(),
+            Some("last")
+        );
         assert_eq!(read_jsonl_line(&mut reader).unwrap(), None);
 
         let mut reader = Cursor::new(b"ok\n\xff\xfe\nnext\n".to_vec());
         assert_eq!(read_jsonl_line(&mut reader).unwrap().as_deref(), Some("ok"));
-        assert!(matches!(read_jsonl_line(&mut reader), Err(FrameError::InvalidUtf8)));
-        assert_eq!(read_jsonl_line(&mut reader).unwrap().as_deref(), Some("next"));
+        assert!(matches!(
+            read_jsonl_line(&mut reader),
+            Err(FrameError::InvalidUtf8)
+        ));
+        assert_eq!(
+            read_jsonl_line(&mut reader).unwrap().as_deref(),
+            Some("next")
+        );
     }
 
     #[test]
@@ -1229,7 +1249,11 @@ mod tests {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         let contents = fs::read_to_string(&path).unwrap();
-        for needle in ["phase=implement", "command=cargo test exit_code=0", "nudge author=alice"] {
+        for needle in [
+            "phase=implement",
+            "command=cargo test exit_code=0",
+            "nudge author=alice",
+        ] {
             assert!(contents.contains(needle), "log missing {needle}");
             assert!(stderr.contains(needle), "stderr missing {needle}");
         }
@@ -1253,7 +1277,10 @@ mod tests {
             Some(matching.as_path())
         );
         assert_eq!(find_session_file(&root, "missing").unwrap(), None);
-        assert_eq!(find_session_file(&tmp.path().join("absent"), "x").unwrap(), None);
+        assert_eq!(
+            find_session_file(&tmp.path().join("absent"), "x").unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -1302,7 +1329,9 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert!(argv.windows(2).any(|w| w == ["--mode", "rpc"]));
-        assert!(argv.windows(2).any(|w| w[0] == "--session-dir" && w[1] == ctx.session_dir(1).display().to_string()));
+        assert!(argv
+            .windows(2)
+            .any(|w| w[0] == "--session-dir" && w[1] == ctx.session_dir(1).display().to_string()));
         assert!(argv.windows(2).any(|w| w == ["--name", "owner/repo-7"]));
         assert!(!argv.iter().any(|a| a == "--session"));
         session.shutdown().unwrap();
@@ -1339,7 +1368,10 @@ mod tests {
             .lines()
             .map(ToString::to_string)
             .collect();
-        let pos = argv.iter().position(|a| a == "--session").expect("--session present");
+        let pos = argv
+            .iter()
+            .position(|a| a == "--session")
+            .expect("--session present");
         assert_eq!(argv[pos + 1], session_path.display().to_string());
         session.shutdown().unwrap();
 
@@ -1411,7 +1443,10 @@ mod tests {
     #[test]
     fn structured_result_parsing_accepts_all_forms_and_rejects_invalid() {
         assert_eq!(
-            parse_agent_result("done\n{\"status\":\"done\",\"summary\":\"ok\",\"screenshots\":[\"a.png\"]}").unwrap(),
+            parse_agent_result(
+                "done\n{\"status\":\"done\",\"summary\":\"ok\",\"screenshots\":[\"a.png\"]}"
+            )
+            .unwrap(),
             AgentResult::Done {
                 summary: "ok".to_string(),
                 screenshots: vec!["a.png".to_string()],
@@ -1615,7 +1650,10 @@ mod tests {
             "Do not push",
             "timeout",
         ] {
-            assert!(implement.contains(needle), "implement prompt missing {needle}");
+            assert!(
+                implement.contains(needle),
+                "implement prompt missing {needle}"
+            );
         }
         let continuation = build_continuation_prompt(
             "owner/repo",
