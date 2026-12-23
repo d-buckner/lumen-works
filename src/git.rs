@@ -486,12 +486,11 @@ pub fn prune_stale(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::PATH_LOCK;
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::MutexGuard;
     use tempfile::TempDir;
-
-    static PATH_LOCK: Mutex<()> = Mutex::new(());
 
     struct FakePath {
         _guard: MutexGuard<'static, ()>,

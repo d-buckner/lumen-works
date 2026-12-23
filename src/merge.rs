@@ -632,6 +632,9 @@ mod tests {
     use std::process::Command;
 
     fn git(cwd: &Path, args: &[&str]) {
+        let _guard = crate::test_support::PATH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let out = Command::new("git")
             .args(args)
             .current_dir(cwd)
@@ -659,14 +662,17 @@ mod tests {
         fs::write(clone.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
         git(&clone, &["add", "."]);
         git(&clone, &["commit", "-q", "-m", "initial"]);
-        let base = String::from_utf8(
+        let base = String::from_utf8({
+            let _guard = crate::test_support::PATH_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             Command::new("git")
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&clone)
                 .output()
                 .unwrap()
-                .stdout,
-        )
+                .stdout
+        })
         .unwrap();
         (tmp, ctx, base.trim().to_string())
     }
@@ -684,6 +690,9 @@ mod tests {
     }
 
     fn head(clone: &Path) -> String {
+        let _guard = crate::test_support::PATH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         String::from_utf8(
             Command::new("git")
                 .args(["rev-parse", "HEAD"])

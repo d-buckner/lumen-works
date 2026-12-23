@@ -696,12 +696,11 @@ struct RawCheckRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::PATH_LOCK;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use std::sync::{Mutex, MutexGuard};
-
-    static PATH_LOCK: Mutex<()> = Mutex::new(());
+    use std::sync::MutexGuard;
 
     struct FakeGh {
         _guard: MutexGuard<'static, ()>,
