@@ -607,7 +607,9 @@ pub fn risk_gate(
         ));
     }
     for label in issue_labels {
-        if label.eq_ignore_ascii_case("security") || label.eq_ignore_ascii_case("human-review") {
+        if label.eq_ignore_ascii_case(config::LABEL_SECURITY)
+            || label.eq_ignore_ascii_case(config::LABEL_HUMAN_REVIEW)
+        {
             reasons.push(format!("issue has the '{label}' label"));
         }
     }
@@ -658,6 +660,7 @@ fn parse_string_list(raw: Option<&str>, field: &str) -> Result<Vec<String>, Lume
 
 pub struct MergeLock {
     file: File,
+    #[cfg(test)]
     path: PathBuf,
 }
 
@@ -696,9 +699,14 @@ impl MergeLock {
             }
         }
         log.log(&format!("acquired merge lock for {repo}"));
-        Ok(Self { file, path })
+        Ok(Self {
+            file,
+            #[cfg(test)]
+            path,
+        })
     }
 
+    #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -1005,6 +1013,7 @@ pub fn update_branch_from_base(
     })
 }
 
+#[cfg(test)]
 pub fn finish_base_update_for_review(
     log: &RunLog,
     store: &Store,
@@ -2027,6 +2036,7 @@ pub fn closeout(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn cleanup_blocked_run(
     ctx: &Ctx,
     log: &RunLog,
@@ -2068,7 +2078,6 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::mpsc;
-    use std::sync::MutexGuard;
 
     struct FakeGh {
         _guard: crate::test_support::PathGuard,

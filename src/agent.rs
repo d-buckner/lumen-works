@@ -77,6 +77,7 @@ pub fn write_jsonl_line<W: Write>(writer: &mut W, line: &str) -> Result<(), Lume
         .map_err(|e| LumenError::Runtime(format!("could not write JSONL record: {e}")))
 }
 
+#[cfg(test)]
 pub fn write_jsonl<W: Write>(writer: &mut W, value: &Value) -> Result<(), LumenError> {
     let line = serde_json::to_string(value)
         .map_err(|e| LumenError::Runtime(format!("could not encode JSON record: {e}")))?;
@@ -407,6 +408,7 @@ impl AgentSession {
         &self.info.session_id
     }
 
+    #[cfg(test)]
     pub fn session_file(&self) -> Option<&str> {
         self.info.session_file.as_deref()
     }
@@ -482,11 +484,6 @@ impl AgentSession {
         let text = self.get_last_assistant_text_at(deadline)?;
         self.log.assistant_summary(&text);
         Ok(text)
-    }
-
-    pub fn get_last_assistant_text(&self, timeout: Duration) -> Result<String, LumenError> {
-        let deadline = Instant::now() + timeout;
-        self.get_last_assistant_text_at(deadline)
     }
 
     fn get_last_assistant_text_at(&self, deadline: Instant) -> Result<String, LumenError> {

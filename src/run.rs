@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -14,10 +14,9 @@ use crate::agent::{
     AgentSessionConfig, EventCallback, Question, RunLog,
 };
 use crate::config::{
-    ensure_private_dir, is_active_phase, Ctx, CHILD_TIMEOUT_SECS, COMMENT_MARKER_PREFIX,
-    HEARTBEAT_SECS, LABEL_BLOCKED, LABEL_READY, LABEL_WORKING, LEASE_SECS, PHASE_BLOCKED,
-    PHASE_CLAIM, PHASE_DONE, PHASE_FIX, PHASE_IMPLEMENT, PHASE_MERGE, PHASE_PR, PHASE_PREPARE,
-    PHASE_REVIEW,
+    is_active_phase, Ctx, CHILD_TIMEOUT_SECS, COMMENT_MARKER_PREFIX, HEARTBEAT_SECS, LABEL_BLOCKED,
+    LABEL_READY, LABEL_WORKING, LEASE_SECS, PHASE_BLOCKED, PHASE_CLAIM, PHASE_DONE, PHASE_FIX,
+    PHASE_IMPLEMENT, PHASE_MERGE, PHASE_PR, PHASE_PREPARE, PHASE_REVIEW,
 };
 use crate::error::LumenError;
 use crate::git;
@@ -501,7 +500,6 @@ fn start_agent_session(
 fn correct_worktree(
     ctx: &Ctx,
     store: &Store,
-    repo: &Repo,
     run: &Run,
     log: &RunLog,
     session: &AgentSession,
@@ -1455,16 +1453,7 @@ fn run_issue_inner(
             }
             AgentResult::Done { .. } => {}
         }
-        let corrected = correct_worktree(
-            ctx,
-            store,
-            repo,
-            &run,
-            log,
-            &session,
-            &workdir,
-            &details.title,
-        );
+        let corrected = correct_worktree(ctx, store, &run, log, &session, &workdir, &details.title);
         let _ = session.shutdown();
         relay.close();
         if let Err(err) = corrected {
@@ -1573,7 +1562,7 @@ mod tests {
 
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::MutexGuard;
+    use std::path::PathBuf;
 
     use crate::store::NewRepo;
     use crate::test_support::PATH_LOCK;
@@ -1621,12 +1610,10 @@ mod tests {
     }
 
     struct Fixture {
-        tmp: tempfile::TempDir,
+        _tmp: tempfile::TempDir,
         ctx: Ctx,
         store: Store,
         gh_log: PathBuf,
-        gh_dir: PathBuf,
-        pi_script: PathBuf,
         pi_argv_log: PathBuf,
         run_id: i64,
         _path: FakePath,
@@ -1877,12 +1864,10 @@ sys.exit(0)
             .unwrap();
         let _ = extra_scope;
         Fixture {
-            tmp,
+            _tmp: tmp,
             ctx,
             store,
             gh_log,
-            gh_dir,
-            pi_script,
             pi_argv_log,
             run_id,
             _path: path,

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::LumenError;
 
+#[cfg(test)]
 pub const POLL_INTERVAL_SECS: u64 = 60;
 pub const CHECK_POLL_SECS: u64 = 10;
 pub const LEASE_SECS: i64 = 300;
@@ -49,7 +50,7 @@ pub const ACTIVE_PHASES: [&str; 7] = [
 pub const COMMENT_MARKER_PREFIX: &str = "<!-- lumen:";
 
 pub fn is_active_phase(phase: &str) -> bool {
-    !matches!(phase, PHASE_DONE | PHASE_BLOCKED)
+    ACTIVE_PHASES.contains(&phase)
 }
 
 pub fn valid_phases() -> &'static [&'static str] {
@@ -91,6 +92,7 @@ impl Ctx {
         }
     }
 
+    #[cfg(test)]
     pub fn with_state_dir(state_dir: impl Into<PathBuf>) -> Self {
         let lumen_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lumen"));
         Self {
@@ -99,6 +101,7 @@ impl Ctx {
         }
     }
 
+    #[cfg(test)]
     pub fn with_state_dir_and_bin(
         state_dir: impl Into<PathBuf>,
         lumen_bin: impl Into<PathBuf>,
@@ -195,6 +198,7 @@ pub fn parse_repo_name(repo: &str) -> Result<(&str, &str), LumenError> {
     Ok((owner, name))
 }
 
+#[cfg(test)]
 pub fn valid_repo_name(repo: &str) -> bool {
     parse_repo_name(repo).is_ok()
 }

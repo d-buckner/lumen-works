@@ -731,7 +731,6 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use std::sync::MutexGuard;
 
     struct FakeGh {
         _guard: crate::test_support::PathGuard,

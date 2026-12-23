@@ -476,7 +476,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
-    use std::sync::MutexGuard;
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tempfile::TempDir;

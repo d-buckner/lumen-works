@@ -151,12 +151,19 @@ pub struct LogResult {
 
 #[derive(Debug)]
 pub struct AttachStream {
+    #[cfg(test)]
     pub repo: String,
+    #[cfg(test)]
     pub issue: i64,
+    #[cfg(test)]
     pub run_id: i64,
+    #[cfg(test)]
     pub phase: String,
+    #[cfg(test)]
     pub branch: String,
+    #[cfg(test)]
     pub log_path: PathBuf,
+    #[cfg(test)]
     pub read_only: bool,
     pub stream: UnixStream,
 }
@@ -166,6 +173,7 @@ impl AttachStream {
         self.stream.try_clone()
     }
 
+    #[cfg(test)]
     pub fn send_steer(&mut self, text: &str) -> Result<(), LumenError> {
         if self.read_only {
             return Err(LumenError::Usage(
@@ -201,6 +209,7 @@ pub enum AttachError {
 }
 
 impl AttachError {
+    #[cfg(test)]
     pub fn exit_code(&self) -> i32 {
         match self {
             AttachError::NotLive(_) => 4,
@@ -603,7 +612,7 @@ fn not_live_for_run(ctx: &Ctx, run: &Run) -> NotLive {
     }
 }
 
-pub fn attach(ctx: &Ctx, target: &Target, read_only: bool) -> Result<AttachStream, AttachError> {
+pub fn attach(ctx: &Ctx, target: &Target, _read_only: bool) -> Result<AttachStream, AttachError> {
     let store = Store::open(ctx)?;
     let repo = resolve_target_repo(&store, target)?;
     if let Some(run) = store.active_run(&repo.name, target.issue)? {
@@ -611,13 +620,20 @@ pub fn attach(ctx: &Ctx, target: &Target, read_only: bool) -> Result<AttachStrea
         if socket_path.exists() {
             if let Ok(stream) = UnixStream::connect(&socket_path) {
                 return Ok(AttachStream {
+                    #[cfg(test)]
                     repo: run.repo.clone(),
+                    #[cfg(test)]
                     issue: run.issue,
+                    #[cfg(test)]
                     run_id: run.id,
+                    #[cfg(test)]
                     phase: run.phase.clone(),
+                    #[cfg(test)]
                     branch: run.branch.clone(),
+                    #[cfg(test)]
                     log_path: ctx.log_path(run.id),
-                    read_only,
+                    #[cfg(test)]
+                    read_only: _read_only,
                     stream,
                 });
             }
@@ -1597,7 +1613,6 @@ mod tests {
     use std::ffi::OsString;
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
-    use std::sync::MutexGuard;
     use tempfile::TempDir;
 
     const GH_SCRIPT: &str = r#"#!/bin/sh
