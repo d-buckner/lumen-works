@@ -1,10 +1,10 @@
-# Lumen
+# Lumen Works
 
-Lumen is a small local worker. It watches GitHub issues with a `ready` label and turns each issue into a reviewed, merged pull request.
+Lumen Works is a simple local worker and a lights-on software factory. It watches GitHub issues with a `ready` label and turns each issue into a reviewed, merged pull request.
 
-## What Lumen Does
+## What Lumen Works Does
 
-Lumen runs one synchronous Rust binary on one machine with one GitHub identity. For each `ready` issue it claims the issue, cuts a fresh worktree from the base branch, runs a coding agent, writes the PR body from the real diff and verification result, opens the PR, runs an independent review, merges through a risk gate, and cleans up the worktree and branch. It posts at most one review summary or blocked question and one final result on the issue.
+Lumen Works runs one synchronous Rust binary on one machine with one GitHub identity. For each `ready` issue it claims the issue, cuts a fresh worktree from the base branch, runs a coding agent, writes the PR body from the real diff and verification result, opens the PR, runs an independent review, merges through a risk gate, and cleans up the worktree and branch. It posts at most one review summary or blocked question and one final result on the issue.
 
 Design rules in plain language:
 
@@ -35,7 +35,7 @@ Change the install path if needed. Update `ExecStart` in the systemd service whe
 
 ## State Directory
 
-Lumen resolves the state directory in this order:
+Lumen Works resolves the state directory in this order:
 
 1. `LUMEN_STATE_DIR`
 2. `$XDG_STATE_HOME/lumen`
@@ -231,7 +231,7 @@ The timer runs `lumen run` every minute. The service is `Type=oneshot` and runs 
 
 ## Pause Sentinel
 
-If base-branch CI fails after a merge, Lumen writes `$STATE/queue.paused` and opens one fix issue. The queue stays paused while the file exists. Remove the file after the fix to resume:
+If base-branch CI fails after a merge, Lumen Works writes `$STATE/queue.paused` and opens one fix issue. The queue stays paused while the file exists. Remove the file after the fix to resume:
 
 ```sh
 rm "$STATE/queue.paused"
