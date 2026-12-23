@@ -500,6 +500,7 @@ fn start_agent_session(
 fn correct_worktree(
     ctx: &Ctx,
     store: &Store,
+    repo: &Repo,
     run: &Run,
     log: &RunLog,
     session: &AgentSession,
@@ -1453,7 +1454,16 @@ fn run_issue_inner(
             }
             AgentResult::Done { .. } => {}
         }
-        let corrected = correct_worktree(ctx, store, &run, log, &session, &workdir, &details.title);
+        let corrected = correct_worktree(
+            ctx,
+            store,
+            repo,
+            &run,
+            log,
+            &session,
+            &workdir,
+            &details.title,
+        );
         let _ = session.shutdown();
         relay.close();
         if let Err(err) = corrected {
