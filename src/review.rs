@@ -18,6 +18,7 @@ use crate::merge::ScopeReport;
 use crate::store::Store;
 
 pub const INVALID_VERDICT_REASON: &str = "reviewer returned an invalid verdict";
+const MAX_VISIBLE_EVIDENCE_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -337,10 +338,22 @@ fn validate_pass_evidence_detail(
     verdict: &ReviewVerdict,
     evidence: &[String],
 ) -> Result<(), String> {
-    if verdict.verdict == Verdict::Pass && evidence.iter().all(|item| item.trim().is_empty()) {
+    if verdict.verdict == Verdict::Pass && !evidence.iter().any(|item| is_valid_pass_evidence(item))
+    {
         return Err("pass verdict requires at least one command or check as evidence".to_string());
     }
     Ok(())
+}
+
+fn is_valid_pass_evidence(item: &str) -> bool {
+    let item = item.trim();
+    if item.is_empty() {
+        return false;
+    }
+    if let Some(exit_code) = worker_exit_code(item) {
+        return exit_code == 0;
+    }
+    !is_pure_inspection_command(item)
 }
 
 pub fn extract_bash_command(event_line: &str) -> Option<String> {
@@ -520,15 +533,20 @@ pub fn render_summary_comment(payload: &ReviewSummary) -> Result<String, LumenEr
 
     let mut out = String::new();
     out.push_str(&format!(
-        "Review verdict: {}\n\n",
+        "Review verdict: {}\nAI Generated\n\n",
         payload.verdict.verdict.as_str()
     ));
-    if payload.evidence.is_empty() {
+    let visible_evidence: Vec<String> = payload
+        .evidence
+        .iter()
+        .filter_map(|item| visible_evidence_bullet(item))
+        .collect();
+    if visible_evidence.is_empty() {
         out.push_str("Evidence: None\n\n");
     } else {
         out.push_str("Evidence:\n");
-        for item in &payload.evidence {
-            out.push_str(&format!("- {}\n", single_line(item)));
+        for bullet in &visible_evidence {
+            out.push_str(&format!("{bullet}\n"));
         }
         out.push('\n');
     }
@@ -613,6 +631,224 @@ fn normalize_identity_part(text: &str) -> String {
 
 fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn visible_evidence_bullet(item: &str) -> Option<String> {
+    let item = item.trim();
+    if item.is_empty() {
+        return None;
+    }
+    if let Some(exit_code) = worker_exit_code(item) {
+        if exit_code != 0 {
+            return None;
+        }
+    } else if is_pure_inspection_command(item) {
+        return None;
+    }
+    let collapsed = single_line(item);
+    let text = collapsed
+        .strip_prefix("- ")
+        .or_else(|| collapsed.strip_prefix("* "))
+        .unwrap_or(&collapsed)
+        .trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(
+        &format!("- {text}"),
+        MAX_VISIBLE_EVIDENCE_CHARS,
+    ))
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    if max <= 3 {
+        return text.chars().take(max).collect();
+    }
+    let mut out: String = text.chars().take(max - 3).collect();
+    out.push_str("...");
+    out
+}
+
+fn worker_exit_code(item: &str) -> Option<i32> {
+    let (_, after_arrow) = item.rsplit_once("->")?;
+    let rest = after_arrow.trim_start();
+    let rest = rest
+        .strip_prefix("exit code")
+        .or_else(|| rest.strip_prefix("exit"))?
+        .trim_start();
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    if digits.is_empty() || digits == "-" {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn is_pure_inspection_command(command: &str) -> bool {
+    let segments = shell_segments(command);
+    !segments.is_empty()
+        && segments
+            .iter()
+            .all(|segment| is_inspection_segment(segment))
+}
+
+fn shell_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(active_quote) = quote {
+            current.push(ch);
+            if ch == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            '\\' => {
+                current.push(ch);
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            '\n' | ';' => segments.push(std::mem::take(&mut current)),
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                }
+                segments.push(std::mem::take(&mut current));
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                segments.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    segments.push(current);
+    segments.retain(|segment| !segment.trim().is_empty());
+    segments
+}
+
+fn is_inspection_segment(segment: &str) -> bool {
+    let tokens: Vec<&str> = segment.split_whitespace().collect();
+    let mut index = 0;
+    loop {
+        while let Some(token) = tokens.get(index) {
+            if matches!(*token, "(" | "{" | "!") {
+                index += 1;
+            } else {
+                break;
+            }
+        }
+        let Some(token) = tokens.get(index) else {
+            return false;
+        };
+        match *token {
+            "timeout" => {
+                index += 1;
+                while let Some(option) = tokens.get(index) {
+                    if !option.starts_with('-') {
+                        break;
+                    }
+                    let flag = *option;
+                    index += 1;
+                    if matches!(flag, "-k" | "--kill-after" | "-s" | "--signal")
+                        && index < tokens.len()
+                    {
+                        index += 1;
+                    }
+                }
+                if index < tokens.len() {
+                    index += 1;
+                }
+            }
+            "env" => {
+                index += 1;
+                while let Some(token) = tokens.get(index) {
+                    if token.starts_with('-') {
+                        let flag = *token;
+                        index += 1;
+                        if matches!(flag, "-u" | "--unset" | "-C" | "--chdir")
+                            && index < tokens.len()
+                        {
+                            index += 1;
+                        }
+                    } else if is_env_assignment(token) {
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            token if is_env_assignment(token) => index += 1,
+            _ => break,
+        }
+    }
+    let Some(first) = tokens.get(index) else {
+        return false;
+    };
+    let first = clean_command_token(first);
+    if matches!(
+        first,
+        "pwd"
+            | "ls"
+            | "cat"
+            | "sed"
+            | "grep"
+            | "find"
+            | "which"
+            | "echo"
+            | "head"
+            | "tail"
+            | "wc"
+            | "sort"
+            | "uniq"
+            | "awk"
+            | "rg"
+            | "true"
+    ) {
+        return true;
+    }
+    if first == "git" {
+        if let Some(second) = tokens.get(index + 1) {
+            return matches!(
+                clean_command_token(second),
+                "status" | "diff" | "log" | "show"
+            );
+        }
+    }
+    false
+}
+
+fn clean_command_token(token: &str) -> &str {
+    token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '(' | ')' | '{' | '}' | '!' | ';' | '&' | '|' | '`' | '\'' | '"'
+        )
+    })
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn finding_log_text(finding: &Finding) -> String {
@@ -1309,6 +1545,151 @@ mod tests {
         assert!(marker.contains("--\\u003e"));
         assert!(!marker.contains("--> comment"));
         assert!(marker.ends_with(" -->"));
+    }
+
+    #[test]
+    fn render_summary_comment_filters_evidence_and_keeps_marker_full() {
+        let full_evidence = vec![
+            "cargo test\n   --all   -- --nocapture".to_string(),
+            "pwd && ls -la".to_string(),
+            "sed -n '1,80p' src/review.rs".to_string(),
+            "grep -n evidence src/review.rs | head -20".to_string(),
+            "git status --short".to_string(),
+            "timeout 120 cargo test".to_string(),
+            "env PATH=/usr/local/go/bin:$PATH ./scripts/validate --tier pr".to_string(),
+            "- `cargo test` -> exit code 127".to_string(),
+            "- `echo test -> ok && cargo test` -> exit code 127".to_string(),
+        ];
+        let payload = ReviewSummary {
+            run_id: 7,
+            head_sha: "abc123".to_string(),
+            verdict: parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap(),
+            evidence: full_evidence.clone(),
+        };
+        let body = render_summary_comment(&payload).unwrap();
+        let visible = body.split("<!-- lumen:review ").next().unwrap();
+        assert_eq!(
+            visible
+                .lines()
+                .filter(|line| *line == "AI Generated")
+                .count(),
+            1
+        );
+        assert!(visible.starts_with("Review verdict: pass\nAI Generated\n"));
+        assert!(visible.contains("Evidence:\n"));
+        assert!(visible.contains("- cargo test --all -- --nocapture"));
+        assert!(visible.contains("- timeout 120 cargo test"));
+        assert!(visible.contains("- env PATH=/usr/local/go/bin:$PATH ./scripts/validate --tier pr"));
+        for excluded in [
+            "pwd",
+            "ls -la",
+            "sed -n",
+            "grep -n",
+            "git status",
+            "exit code 127",
+        ] {
+            assert!(
+                !visible.contains(excluded),
+                "{excluded} leaked into {visible}"
+            );
+        }
+        let marker = body
+            .lines()
+            .find(|line| line.starts_with("<!-- lumen:review "))
+            .expect("review marker line");
+        let expected_evidence = serde_json::to_string(&full_evidence).unwrap();
+        assert!(marker.contains(&format!("\"evidence\":{expected_evidence}")));
+    }
+
+    #[test]
+    fn rendered_evidence_bullets_collapse_whitespace_and_truncate_to_120_chars() {
+        let long = format!("cargo test\n{}", "   word".repeat(40));
+        let payload = ReviewSummary {
+            run_id: 7,
+            head_sha: "abc123".to_string(),
+            verdict: parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap(),
+            evidence: vec![long],
+        };
+        let body = render_summary_comment(&payload).unwrap();
+        let visible = body.split("<!-- lumen:review ").next().unwrap();
+        let bullet = visible
+            .lines()
+            .find(|line| line.starts_with("- cargo test"))
+            .expect("evidence bullet");
+        assert!(
+            bullet.chars().count() <= 120,
+            "bullet is {} chars: {bullet}",
+            bullet.chars().count()
+        );
+        assert!(!bullet.contains("  "));
+        assert!(bullet.ends_with("..."));
+    }
+
+    #[test]
+    fn pass_evidence_rejects_failed_worker_commands_and_inspection_commands() {
+        let pass = parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap();
+        let bad = vec![
+            "- `cargo test` -> exit code 127".to_string(),
+            "- `echo test -> ok && cargo test` -> exit code 127".to_string(),
+            "pwd".to_string(),
+            "ls -la".to_string(),
+            "cat src/review.rs".to_string(),
+            "sed -n '1,50p' src/review.rs".to_string(),
+            "grep -n foo src/review.rs".to_string(),
+            "find . -maxdepth 2".to_string(),
+            "which cargo".to_string(),
+            "echo done".to_string(),
+            "git status --short".to_string(),
+            "git diff --stat".to_string(),
+            "git log --oneline -5".to_string(),
+            "git show HEAD".to_string(),
+            "pwd && ls -la".to_string(),
+        ];
+        assert!(validate_verdict_evidence(&pass, &bad).is_err());
+        let payload = ReviewSummary {
+            run_id: 7,
+            head_sha: "abc123".to_string(),
+            verdict: pass.clone(),
+            evidence: bad,
+        };
+        assert!(render_summary_comment(&payload).is_err());
+        for good in [
+            "- `cargo test` -> exit code 0".to_string(),
+            "timeout 120 cargo test".to_string(),
+            "env PATH=/usr/local/go/bin:$PATH cargo clippy --all-targets".to_string(),
+            "./scripts/validate --tier pr".to_string(),
+        ] {
+            validate_verdict_evidence(&pass, std::slice::from_ref(&good)).unwrap();
+        }
+    }
+
+    #[test]
+    fn run_review_turn_blocks_pass_with_only_failed_worker_and_inspection_evidence() {
+        let (tmp, ctx, store, run_id) = open_state();
+        let workdir = tmp.path().join("work");
+        fs::create_dir_all(&workdir).unwrap();
+        let log = RunLog::open(ctx.log_path(run_id)).unwrap();
+        let pi = FakePi::new(
+            r#"{"verdict":"pass","findings":[],"question":null}"#,
+            &["pwd", "ls -la", "cat src/review.rs"],
+        );
+        let config = session_config(&pi.script, &workdir, run_id, None);
+        let err = run_review_turn(
+            &ctx,
+            &store,
+            &config,
+            &log,
+            "Review.",
+            "- `cargo test` -> exit code 127",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, LumenError::Blocked(ref message) if message == INVALID_VERDICT_REASON),
+            "{err:?}"
+        );
+        assert!(fs::read_to_string(ctx.log_path(run_id))
+            .unwrap()
+            .contains("pass verdict requires at least one command or check as evidence"));
     }
 
     #[test]
