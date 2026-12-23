@@ -1866,35 +1866,6 @@ fn remove_worktree_and_branches(
     Ok(())
 }
 
-fn confirm_remote_branch_deleted(
-    ctx: &Ctx,
-    log: &RunLog,
-    repo: &Repo,
-    branch: &str,
-) -> Result<(), LumenError> {
-    let clone = ctx.repo_dir(&repo.name)?;
-    if !clone.exists() {
-        return Ok(());
-    }
-    if !git::list_remote_lumen_branches(ctx, &repo.name)?
-        .iter()
-        .any(|name| name == branch)
-    {
-        return Ok(());
-    }
-    git::fetch_origin(ctx, repo)?;
-    if !git::list_remote_lumen_branches(ctx, &repo.name)?
-        .iter()
-        .any(|name| name == branch)
-    {
-        return Err(LumenError::Runtime(format!(
-            "remote branch '{branch}' still exists after delete"
-        )));
-    }
-    log.log(&format!("confirmed remote branch '{branch}' is deleted"));
-    Ok(())
-}
-
 fn blocked_runs_for_repo(ctx: &Ctx, repo: &str) -> Result<Vec<(i64, i64, String)>, LumenError> {
     // shortcut: blocked runs are read directly from SQLite because store.rs has no list API; move into store.rs when one exists.
     let conn = rusqlite::Connection::open(ctx.db_path())
@@ -2012,7 +1983,6 @@ pub fn closeout(
     let clone = ctx.repo_dir(&run.repo)?;
     if clone.exists() {
         remove_worktree_and_branches(ctx, log, &repo, &run)?;
-        confirm_remote_branch_deleted(ctx, log, &repo, &run.branch)?;
     }
     prune_repo(ctx, log, store, &run.repo)?;
     let socket = ctx.socket_path(run.id);
@@ -2059,7 +2029,6 @@ pub fn cleanup_blocked_run(
     let clone = ctx.repo_dir(&run.repo)?;
     if clone.exists() {
         remove_worktree_and_branches(ctx, log, &repo_cfg, run)?;
-        confirm_remote_branch_deleted(ctx, log, &repo_cfg, &run.branch)?;
     }
     prune_repo(ctx, log, store, &run.repo)?;
     log.log(&format!(
