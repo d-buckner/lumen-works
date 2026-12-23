@@ -21,7 +21,9 @@ jobs:
           components: clippy, rustfmt
       - name: Format
         run: cargo fmt --all -- --check
+      - name: Check
+        run: cargo check --all-targets
       - name: Clippy
-        run: cargo clippy --all-targets -- -A clippy::all
+        run: cargo clippy --all-targets -- --cap-lints warn
       - name: Test
         run: cargo test -- --test-threads=1

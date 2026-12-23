@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::LumenError;
 
-#[cfg(test)]
+#[allow(dead_code)]
 pub const POLL_INTERVAL_SECS: u64 = 60;
 pub const CHECK_POLL_SECS: u64 = 10;
 pub const LEASE_SECS: i64 = 300;
@@ -37,6 +37,7 @@ pub const PHASE_MERGE: &str = "merge";
 pub const PHASE_DONE: &str = "done";
 pub const PHASE_BLOCKED: &str = "blocked";
 
+#[cfg(test)]
 pub const ACTIVE_PHASES: [&str; 7] = [
     PHASE_CLAIM,
     PHASE_PREPARE,
@@ -50,7 +51,7 @@ pub const ACTIVE_PHASES: [&str; 7] = [
 pub const COMMENT_MARKER_PREFIX: &str = "<!-- lumen:";
 
 pub fn is_active_phase(phase: &str) -> bool {
-    ACTIVE_PHASES.contains(&phase)
+    !matches!(phase, PHASE_DONE | PHASE_BLOCKED)
 }
 
 pub fn valid_phases() -> &'static [&'static str] {
@@ -243,17 +244,10 @@ mod tests {
 
     #[test]
     fn active_phase_predicate() {
-        for p in [
-            "claim",
-            "prepare",
-            "implement",
-            "pr",
-            "review",
-            "fix",
-            "merge",
-        ] {
+        for p in ACTIVE_PHASES {
             assert!(is_active_phase(p), "{p} must be active");
         }
+        assert!(is_active_phase("legacy"));
         assert!(!is_active_phase("done"));
         assert!(!is_active_phase("blocked"));
     }
