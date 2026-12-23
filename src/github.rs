@@ -137,7 +137,10 @@ fn failure_summary(full_args: &[String], output: &CommandOutput) -> String {
     if detail.is_empty() {
         format!("command '{command}' exited with code {}", output.code)
     } else {
-        format!("command '{command}' exited with code {}: {detail}", output.code)
+        format!(
+            "command '{command}' exited with code {}: {detail}",
+            output.code
+        )
     }
 }
 
@@ -225,7 +228,11 @@ pub fn issue_details(repo: &str, number: i64) -> Result<IssueDetails, LumenError
         body: raw.body,
         state: raw.state,
         labels: raw.labels.into_iter().map(|label| label.name).collect(),
-        comments: raw.comments.into_iter().map(RawComment::into_comment).collect(),
+        comments: raw
+            .comments
+            .into_iter()
+            .map(RawComment::into_comment)
+            .collect(),
     })
 }
 
@@ -256,7 +263,14 @@ pub fn edit_issue_labels(
 
 pub fn list_labels(repo: &str) -> Result<Vec<String>, LumenError> {
     let out = gh_ok(
-        &["label", "list", "--limit", LABEL_LIST_LIMIT, "--json", "name"],
+        &[
+            "label",
+            "list",
+            "--limit",
+            LABEL_LIST_LIMIT,
+            "--json",
+            "name",
+        ],
         Some(repo),
     )?;
     let raw: Vec<RawLabel> = parse_json("gh label list", &out.stdout)?;
@@ -394,7 +408,13 @@ pub fn edit_pr_body(repo: &str, number: i64, body_file: &Path) -> Result<(), Lum
 
 pub fn list_pr_checks(repo: &str, number: i64) -> Result<Vec<PrCheck>, LumenError> {
     let number_s = number.to_string();
-    let args = ["pr", "checks", &number_s, "--json", "name,state,bucket,link"];
+    let args = [
+        "pr",
+        "checks",
+        &number_s,
+        "--json",
+        "name,state,bucket,link",
+    ];
     let full_args = build_gh_args(&args, Some(repo));
     let out = gh(&args, Some(repo))?;
     match serde_json::from_str::<Vec<PrCheck>>(&out.stdout) {
@@ -428,14 +448,7 @@ pub fn create_comment(repo: &str, number: i64, body: &str) -> Result<(), LumenEr
     let endpoint = format!("repos/{repo}/issues/{number}/comments");
     let field = format!("body={body}");
     gh_ok(
-        &[
-            "api",
-            &endpoint,
-            "--method",
-            "POST",
-            "--raw-field",
-            &field,
-        ],
+        &["api", &endpoint, "--method", "POST", "--raw-field", &field],
         None,
     )?;
     Ok(())
@@ -445,14 +458,7 @@ pub fn update_comment(repo: &str, comment_id: &str, body: &str) -> Result<(), Lu
     let endpoint = format!("repos/{repo}/issues/comments/{comment_id}");
     let field = format!("body={body}");
     gh_ok(
-        &[
-            "api",
-            &endpoint,
-            "--method",
-            "PATCH",
-            "--raw-field",
-            &field,
-        ],
+        &["api", &endpoint, "--method", "PATCH", "--raw-field", &field],
         None,
     )?;
     Ok(())
@@ -1055,7 +1061,8 @@ fi
     fn create_pr_exact_argv_and_parses_number() {
         let fake = FakeGh::new("echo 'https://github.com/owner/name/pull/42'\n");
         let path = Path::new("/tmp/pr-body.md");
-        let number = create_pr("owner/name", "main", "lumen/issue-12-fix", "Fix bug", path).unwrap();
+        let number =
+            create_pr("owner/name", "main", "lumen/issue-12-fix", "Fix bug", path).unwrap();
         assert_eq!(number, 42);
         assert_eq!(
             fake.only_call(),
@@ -1191,10 +1198,7 @@ exit 8
         );
         assert_eq!(
             fake.only_call(),
-            vec![
-                "api",
-                "repos/owner/name/issues/12/comments?per_page=100"
-            ]
+            vec!["api", "repos/owner/name/issues/12/comments?per_page=100"]
         );
         drop(fake);
 
@@ -1286,7 +1290,10 @@ exit 8
         );
         assert_eq!(
             fake.only_call(),
-            vec!["api", "repos/owner/name/commits/abc123/check-runs?per_page=100"]
+            vec![
+                "api",
+                "repos/owner/name/commits/abc123/check-runs?per_page=100"
+            ]
         );
         drop(fake);
 
@@ -1305,7 +1312,8 @@ exit 8
     #[test]
     fn create_issue_exact_argv_and_parses_number_and_url() {
         let fake = FakeGh::new("echo 'https://github.com/owner/name/issues/77'\n");
-        let issue = create_issue("owner/name", "Base branch CI failed", "See #42\nMerge abc").unwrap();
+        let issue =
+            create_issue("owner/name", "Base branch CI failed", "See #42\nMerge abc").unwrap();
         assert_eq!(
             issue,
             CreatedIssue {
