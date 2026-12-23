@@ -64,9 +64,11 @@ tasks. The worker stops when a task needs a design decision.
    `lumen run-issue <id>` as a child process, and exits. Concurrency is just
    more child processes. No threads, no async tasks, no in-memory queue.
 5. **Files, SQLite, locks, sockets, signals.** State lives in one SQLite file.
-   Locks use SQLite transactions or `flock`. Live control uses a Unix domain
-   socket in the run directory. Logs go to stderr, so systemd/journald or a
-   shell redirect owns them. `SIGTERM` and `SIGINT` stop cleanly.
+   Short atomic decisions (claim, slot count, lease) use one SQLite transaction.
+   Long external work (scheduler tick, per-repo merge) uses one `flock`. Never
+   use both for the same decision. Live control uses a Unix domain socket in
+   the run directory. stderr is the log transport; each run also writes one
+   record file. `SIGTERM` and `SIGINT` stop cleanly.
 6. **No hidden magic.** No generated state machines, no dynamic config
    layers, no internal RPC beyond the agent's own JSONL protocol. A function
    called `run_issue` reads from top to bottom and shows every step.
@@ -110,16 +112,14 @@ Rules for the worker:
 
 ### 3.2 Breaking work into tasks
 
-`lumen shape <goal-or-issue>` is an optional planning helper for the maintainer.
-It runs a read-only agent session with a configured larger model. It reads the
-repository and writes ordered task drafts as markdown under
-`<state_dir>/drafts/`. Each draft is a candidate GitHub issue in the task
-contract format below. `lumen shape` never edits code, never creates issues,
-and never labels anything `ready`. The maintainer edits the drafts, creates
-issues, and applies `ready` when a task is ready to execute.
+The maintainer, optionally with a larger model, breaks work into digestible
+GitHub issues before labeling them `ready`. GitHub issues are the task API.
+Lumen has no separate planning mode, draft store, or task-creation command. It
+only reads issues labeled `ready` and executes them.
 
-A maintainer can also do this shaping with any other tool or by hand. The
-worker only depends on the issue contract, not on how the issue was written.
+The maintainer can use any tool or workflow to shape the tasks. Lumen only
+depends on the issue contract, not on how the issue was written. A repository
+can add an issue template that matches the contract in section 3.3.
 
 ### 3.3 Task contract
 
@@ -180,13 +180,14 @@ Use four labels by default. Names are configurable per repository.
 
 | Label | Meaning |
 |---|---|
-| `ready` | Issue is eligible for work |
-| `working` | One run owns the issue |
-| `blocked` | Human action is required |
-| `done` | Delivery merged or issue closed by the worker |
+| `ready` | Issue is eligible for work. This label name is configurable. |
+| `working` | One run owns the issue. |
+| `blocked` | Human action is required. |
 
-Add `human-review` only when the risk gate requires a person. Never write
-delivery labels to a PR. Remove `ready` and `working` when the worker finishes.
+Add the fixed label `human-review` only when the risk gate requires a person.
+Never write delivery labels to a PR. Remove `ready`, `working`, and `blocked`
+when the worker finishes. A closed issue is the final state; there is no `done`
+label.
 
 ### 5.2 Queue and concurrency
 
@@ -194,28 +195,36 @@ delivery labels to a PR. Remove `ready` and `working` when the worker finishes.
 - The scheduler is `lumen run`. It claims eligible issues and spawns one child
   process per run: `lumen run-issue <run_id>`. Each child owns one worktree and
   one agent session and renews its lease with a heartbeat.
+- An **active run** is one whose `phase` is not `done` or `blocked`. This one
+  definition is used by the unique index, the slot count, status, and resume.
+  `lease_until` only says whether the worker process is alive. A stale lease
+  still occupies its issue slot and counts toward limits.
 - Two limits:
   - `global_max_concurrent` is one setting for the whole worker. Default 1.
   - `repo.max_concurrent` is one column per repository. Default 1.
-- Before claiming, count active runs (`phase` not `done` or `blocked` and
-  `lease_until > now`) globally and for that repository. Claim only when both
-  counts are below their limits. Do the count and the insert inside one
-  `BEGIN IMMEDIATE` SQLite transaction so two ticks cannot exceed a limit.
+- Each tick runs in this order: resume stale active runs whose lease expired;
+  count active runs globally and for the target repository; claim ready issues
+  whose repo and issue have no active run. Do the count and insert inside one
+  `BEGIN IMMEDIATE` SQLite transaction so two ticks cannot exceed a limit. If a
+  lowered limit leaves active runs above the limit, do not kill them; claim no
+  new work until the count drops.
 - Claim by swapping `ready` to `working` with `gh issue edit`. Before starting,
   check for an open PR linked to the issue and for an active run in SQLite.
 - Order: oldest `ready` issue first. Fill slots until both limits are reached.
 - Merges are serialized per repository even when `repo.max_concurrent` is above
   1. Take a per-repo merge lock with `flock` before the merge gate. A second run
   waits, then re-checks its branch against the new base and re-runs checks.
-- On crash or restart, resume any `working` issue whose lease is stale. Reuse
-  its existing branch and worktree. Never open a second PR for the same issue.
 - `lumen run` exits after it spawns children. A systemd timer runs it every
   minute to refill freed slots. No long-lived scheduler daemon is required.
 
-### 5.3 Runs and branches
+### 5.3 Runs, branches, and directories
 
-- Branch name: `lumen/issue-<number>-<short-slug>`.
-- Worktree path: `<state_dir>/worktrees/<repo>-<number>-<run_id>`.
+- Branch name: `lumen/issue-<number>-<short-slug>`. Store it in `runs.branch`
+  because the slug comes from the issue title at claim time.
+- Worktree path, derived from the run: `<state_dir>/worktrees/<repo>-<issue>-<run_id>`.
+- Run directory, derived from the run: `<state_dir>/runs/<run_id>/`. It holds
+  `plan.md`, `run.log`, the Pi session directory, and the live socket. It lives
+  outside the worktree, so no run artifact can dirty git.
 - Base: the latest `origin/<base>` when the run starts. Record the base SHA in
   SQLite.
 - Before merge, update the branch with a rebase or GitHub's update-branch. Do
@@ -230,20 +239,21 @@ One file: `<state_dir>/lumen.db`. Enable WAL mode and `busy_timeout`.
 
 ```sql
 CREATE TABLE settings (
-  key TEXT PRIMARY KEY,           -- 'global_max_concurrent'
+  key TEXT PRIMARY KEY,           -- known keys only; unknown key is a usage error
   value TEXT NOT NULL
 );
 
 CREATE TABLE repos (
   name TEXT PRIMARY KEY,          -- owner/repo
   base_branch TEXT NOT NULL,
-  dispatch_label TEXT NOT NULL,
+  ready_label TEXT NOT NULL DEFAULT 'ready',
   max_concurrent INTEGER NOT NULL DEFAULT 1,
+  max_auto_diff_lines INTEGER NOT NULL DEFAULT 400,
   validate_command TEXT NOT NULL,
-  pr_body_check TEXT,
-  post_merge_commands TEXT,       -- JSON array of strings
-  high_risk_paths TEXT,           -- JSON array of glob strings
-  agent_command TEXT NOT NULL
+  pr_body_check TEXT,             -- shell text; empty means no check
+  base_push_checks TEXT,          -- JSON array of shell commands run on merged tree
+  high_risk_paths TEXT,           -- JSON array of path prefixes
+  agent_command TEXT NOT NULL DEFAULT 'pi'
 );
 
 CREATE TABLE runs (
@@ -251,18 +261,15 @@ CREATE TABLE runs (
   repo TEXT NOT NULL,
   issue INTEGER NOT NULL,
   phase TEXT NOT NULL,            -- claim, prepare, implement, pr, review, merge, done, blocked
-  role TEXT,                      -- implement or review: the live session role
-  branch TEXT,
-  worktree TEXT,
-  session_id TEXT,                -- Pi session id for attach and resume
+  branch TEXT NOT NULL,
+  session_id TEXT,                -- current Pi session id
   base_sha TEXT,
   head_sha TEXT,
   pr_number INTEGER,
   lease_until INTEGER NOT NULL,   -- unix seconds
   started_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  blocked_reason TEXT,
-  log_path TEXT NOT NULL
+  blocked_reason TEXT
 );
 
 CREATE UNIQUE INDEX one_active_run
@@ -272,10 +279,12 @@ CREATE UNIQUE INDEX one_active_run
 
 Use a transaction for claim, lease, and concurrency-count updates. GitHub
 labels are the visible queue. SQLite holds run history and allows resume after
-a crash. Do not write run JSON to GitHub comments.
+a crash. Do not write run JSON to GitHub comments. Worktree, run directory, and
+log paths are derived from the run id, not stored.
 
 ### 5.5 Attach and nudge a live session
 
+Pi is the only supported agent in the MVP. `agent_command` defaults to `pi`.
 Every agent session runs through Pi RPC mode so the worker and a human can both
 talk to it:
 
@@ -284,10 +293,11 @@ pi --mode rpc --session-dir <run_dir>/session --name <repo>-<issue> ...
 ```
 
 The worker speaks JSONL over the child's stdin and stdout. It records the
-current Pi session id in `runs.session_id` and its role in `runs.role`. The
-worker listens on one Unix domain socket at `<run_dir>/agent.sock`. When a
-phase starts a new session (review, or a fix round), the worker rebinds the
-same socket path to the new child.
+current Pi session id in `runs.session_id`. `runs.phase` shows the current role
+(implement, review, or fix). The worker listens on one Unix domain socket at
+`<run_dir>/agent.sock`. When a phase starts a new session, the worker rebinds
+the same socket path to the new child. `agent.rs` owns the child and JSONL
+framing. `session.rs` owns socket bind and rebind only.
 
 The socket is a relay, not a new protocol. A client sends Pi RPC JSONL
 commands. The worker forwards them to Pi's stdin. Pi events from stdout go to
@@ -296,20 +306,16 @@ Rust std and needs no extra crate or daemon.
 
 Commands:
 
-- `lumen attach <issue>`: connect to the live run socket. Print readable events
-  (assistant text, tool calls, phase changes). A line typed at the prompt is
-  sent as a Pi `steer` command (`{"type":"steer","message":"..."}`), so it
-  reaches the agent after the current tool batch and before the next model
-  call. Press Ctrl-] to detach. Detaching never stops the run. If the run is
-  not live, print the log tail and suggest `lumen session <issue>`.
+- `lumen attach <issue> [--repo <owner/repo>]`: connect to the live run socket.
+  Print readable events (assistant text, tool calls). A line typed at the
+  prompt is sent as a Pi `steer` command (`{"type":"steer","message":"..."}`),
+  so it reaches the agent after the current tool batch and before the next
+  model call. Press Ctrl-] to detach. Detaching never stops the run. If the
+  run is not live, print the log tail and point to `lumen logs <issue>`.
 - `lumen attach --read-only <issue>`: observe only. Do not accept stdin or send
-  commands. This also works for any live run by other users on the same host.
+  commands. Same local user only.
 - `lumen nudge <issue> <text>`: one-shot steering message for scripts. Fails
   with a clear error when no live session is attached to that issue.
-- `lumen session <issue>`: open the persisted Pi session interactively in the
-  worktree with `pi --session <session_id>`. This is for a stopped or blocked
-  run. Refuse while the run is live and point to `lumen attach` instead, so two
-  writers never share one session file.
 
 Rules:
 
@@ -317,8 +323,9 @@ Rules:
   worker socket. A disconnected client must not kill Pi.
 - Nudge text is task direction, not trusted automation input. Log every nudge
   with its author (local Unix user), timestamp, and text in the run log.
-- The socket lives under the run directory with mode `0700`. It is removed on
-  close out.
+- The socket lives under the run directory with mode `0700`. It is owner-only
+  and removed on close out. Phase changes go to the run log and `lumen status`,
+  not to the socket.
 - The worker keeps reading Pi stdout even when no client is attached, so the
   run log is always complete.
 
@@ -333,9 +340,10 @@ Rules:
   stop as `blocked` with one question. Do not invent a design or scope.
 - Read repository rules: `AGENTS.md`, `CONTRIBUTING`, AI policy, PR template,
   validation config, and relevant workflows.
-- Write a short plan file under the run worktree's excluded run directory:
+- Write `plan.md` under `<state_dir>/runs/<run_id>/`:
   - acceptance criteria copied from the issue;
   - decisions already made and out of scope copied from the issue;
+  - allowed files or areas parsed from the issue's optional scope bullet;
   - files to change;
   - verification commands from the repository's own tooling;
   - risks and unknowns.
@@ -346,8 +354,8 @@ Rules:
 
 ### Phase 2: Implement
 
-- Run the coding agent in the worktree in Pi RPC mode with a short, stable
-  prompt. Serve the run's Unix socket for attach and nudge (section 5.5).
+- Run Pi in the worktree in RPC mode with a short, stable prompt. Serve the
+  run's Unix socket for attach and nudge (section 5.5).
 - Tell the agent that the issue is the full contract. It implements the stated
   behavior and reuses existing repository patterns. It must stop and report a
   design gap instead of choosing a new architecture.
@@ -357,9 +365,8 @@ Rules:
 - The agent may commit locally. The worker owns git operations that touch the
   remote, PR creation, labels, and merge.
 - The worker checks that the worktree is clean and has commits before opening a
-  PR. It also checks that the diff stays inside the stated scope and has no
-  new dependency, schema, or public contract change unless the issue allows
-  it. A violation stops as `blocked` or goes to human review.
+  PR. A scope or design violation from `merge.rs::classify_diff` (section 11)
+  stops as `blocked` or goes to human review.
 
 ### Phase 3: PR Description and Open
 
@@ -371,15 +378,14 @@ body includes `Fixes #<number>` on its own line.
 ### Phase 4: Independent Review
 
 - Start a new agent session with a reviewer prompt. The reviewer sees the
-  issue, the exact diff from base to head, and the verification output. It does
-  not see the implementer's chat history. The worker rebinds the run socket to
-  this session and sets `runs.role = 'review'`, so a human can attach to it.
+  issue, the exact diff from base to head, the scope report, and the
+  verification output. It does not see the implementer's chat history. The
+  worker rebinds the run socket to this session and sets `runs.phase = 'review'`
+  so a human can attach to it.
 - The reviewer checks correctness, edge cases, callers, security, scope, tests,
   and evidence. It also checks architectural conformance: no new dependency,
   abstraction, module layout, public contract, or schema beyond what the issue
-  authorizes. A design gap is a finding, not a style note. The reviewer returns
-  a structured verdict: pass, findings with severity and file/line, or a human
-  question.
+  authorizes. A design gap is a finding, not a style note.
 - A fix round applies findings in a new agent session. Bounded to 3 rounds. If
   the same finding repeats twice, stop and ask a human.
 - Re-run repository validation after fixes and update the PR body so it
@@ -394,15 +400,14 @@ Merge only when all conditions hold:
 - The PR is open and the head is the reviewed head.
 - Every required check on the PR is green.
 - The repository validation command passes locally on the merge result.
-- Every check that runs on `push` to the base branch also passes on the merge
-  result, or the repository runs it on PRs too. Test the merged tree, not only
-  the PR head.
+- Every command in `base_push_checks` passes on the merge result. Test the
+  merged tree, not only the PR head.
 - The branch is up to date with the base, or the merge queue updates it and
   re-runs checks.
 - No unresolved findings remain.
 - The risk gate allows automatic merge (section 8.3).
 - No other delivery is merging in the same repository. Serialize merges so
-  post-merge checks cannot race.
+  checks on the merged tree cannot race.
 
 Use squash merge by default. Delete the branch after merge. Wait for post-merge
 CI on the base branch. If it fails, pause the queue, open one fix issue or
@@ -410,7 +415,8 @@ revert run, and do not continue merging.
 
 ### Phase 6: Close Out
 
-- Set the issue to `done`, remove `working` and `ready`.
+- The merged PR closes the issue through `Fixes #<number>`. Remove `working`,
+  `ready`, and `blocked` from the issue.
 - Post one short final comment with the PR link and merged commit.
 - Remove the worktree, delete the local and remote branch, clear the lease.
 
@@ -465,9 +471,10 @@ Rules for the PR writer:
   codes. Do not list a suite that did not run.
 - The Architectural Fit section must match the diff. If the diff contains an
   unplanned design change, the worker stops instead of opening a PR.
-- Run the repository's PR body check locally before opening the PR. For
-  example, a changelog check that reads the PR body must run on the file before
-  creation. If a check reads the PR body, run the same logic locally.
+- Run `pr_body_check` before opening the PR. The contract: shell text run
+  with `sh -c`, cwd is the worktree, candidate body on stdin; exit 0 accepts.
+  Empty means no check. For example, a changelog check that reads the PR body
+  runs on the file before creation.
 - The PR title is specific and action-oriented. Use the repository's commit or
   title convention when one exists.
 - The worker updates the PR body after every fix round. The body must match the
@@ -476,14 +483,18 @@ Rules for the PR writer:
 - No attribution footer unless the repository asks for one.
 
 A deterministic `pr_body` module builds the body from the plan, diff stats,
-changed files, verification results, and agent notes. The module rejects any
-body that still contains template placeholder patterns.
+changed files, `classify_diff` output, verification results, and agent notes.
+The module rejects any body that still contains template placeholder patterns.
 
 ## 8. Review, Risk, and Failure Handling
 
 ### 8.1 Review protocol
 
 - The reviewer is a fresh agent session with no implementer history.
+- The reviewer prompt requires one JSON object on the final line:
+  `{"verdict":"pass|findings|human_question","findings":[{"severity":"blocker|major|minor","path":"...","line":0,"note":"...","fix":"..."}],"question":{"summary":"...","options":["..."],"recommended":0}}`.
+  `findings` may be empty and `question` is null unless the verdict is
+  `human_question`. Any parse failure is a `blocked` failure, never a pass.
 - Because one GitHub identity cannot formally approve its own PR, record the
   verdict in a structured PR comment with a hidden marker and a short visible
   summary. Optionally support a second review identity when configured.
@@ -510,8 +521,19 @@ message, worktree state, or merge conflicts it can repair.
 
 ### 8.3 Risk gate
 
-Require human approval before merge when a diff touches any configured
-high-risk path or condition. Defaults:
+`merge.rs::classify_diff(base, head, issue, scope)` returns one `ScopeReport`:
+changed files, line count, high-risk path hits, new dependencies, new modules
+or files, schema or migration changes, public contract changes, and unplanned
+abstractions. Phase 2, section 7, the reviewer, and this gate all read that one
+report; no other code re-derives scope or risk.
+
+`high_risk_paths` holds path prefixes such as `internal/auth/` or exact file
+paths. No glob syntax and no extra crate. An invalid entry is a usage error.
+The task scope comes from the issue's optional files or areas bullet. If the
+issue has none, any new module or file outside the directories touched by the
+diff counts as out of scope.
+
+Require human approval before merge when the report shows any of these:
 
 - authentication, authorization, sessions, secrets, crypto, or OIDC;
 - database migrations or destructive data changes;
@@ -521,22 +543,25 @@ high-risk path or condition. Defaults:
 - any new dependency, new module or file outside the task scope, new
   abstraction or framework, schema or migration change, or cross-module
   refactor not explicitly authorized in the issue;
-- large diffs above a configured threshold;
-- labels such as `security` or `human-review`.
+- a diff longer than `max_auto_diff_lines` (default 400);
+- fixed labels `security` or `human-review` on the issue.
 
-For these, open the PR, finish review, then set `human-review` on the issue and
-post one comment with the risk and what to check. Do not merge. This would
-have stopped security-sensitive and release changes before merge.
+For these, open the PR, finish review, then set `human-review` on the issue.
+Include the risk and what to check in the same review summary comment; do not
+post a third comment. Do not merge.
 
-### 8.4 Retries and crashes
+### 8.4 Retries, resume, and crashes
 
 - Retry transient failures (network, GitHub rate limit, CI infra) with a bound.
 - Do not retry a deterministic failure unchanged. Report the real command and
   exit code in the local log and the blocked reason.
-- Keep the branch and worktree across retries. A resumed run reuses the
-  existing PR when one exists.
-- Lease expiry resumes a crashed run with its stored `session_id` when the
-  session file still exists. It does not duplicate comments or PRs.
+- Resume contract: a run always resumes at its recorded `phase`. Each phase is
+  idempotent. Reuse the existing branch and worktree, reuse the existing PR,
+  resume `session_id` only when its session file exists, and never re-post an
+  existing comment for the same run and phase.
+- `lumen retry <issue>` expires the lease now. The next tick resumes the same
+  run through the normal resume path; there is no separate requeue path.
+- Lease expiry resumes a crashed run through the same contract.
 
 ## 9. Repository Onboarding
 
@@ -544,26 +569,30 @@ have stopped security-sensitive and release changes before merge.
 
 1. Verify `gh auth` and git access.
 2. Detect the default branch.
-3. Create missing dispatch labels.
+3. Create missing labels: `ready` (or the configured name), `working`,
+   `blocked`, `human-review`.
 4. Read repository instructions and PR template.
 5. Offer to check for an issue template that matches the task contract in
    section 3.3. Do not rewrite repository files automatically.
-6. Discover the validation command from repository config or take it from a
-   flag. Prefer the repository's own command, for example
+6. Take flags or prompts for `validate_command`, `pr_body_check` (optional),
+   `base_push_checks` (optional), `high_risk_paths` (optional),
+   `max_auto_diff_lines` (default 400), and `agent_command` (default `pi`).
+   Prefer the repository's own validation command, for example
    `./scripts/validate --tier pr`.
-7. Ask for commands that run only on `push` to the base branch, or record that
-   none exist.
-8. Insert the repository row into SQLite. Keep config in the database, not in a
+7. Insert the repository row into SQLite. Keep config in the database, not in a
    new config language.
 
 ## 10. CLI and MCP: One Service, Two Clients
 
 ### 10.1 One service layer
 
-All behavior lives in `service.rs` as plain Rust functions over a `Ctx`:
-list repos, list runs, get run, read log, claim and spawn, retry, cancel, nudge,
-shape, repo add, config set, doctor, status, attach relay, and so on. Each
-returns a typed result struct or a typed error.
+`service.rs` exposes the operations the two clients call as plain Rust functions
+over a `Ctx`: status, read log, claim and spawn, attach, nudge, retry, cancel,
+repo add, config set, and doctor. Each function validates input and returns a
+typed result or typed error. Pipeline work stays in its owning module (`queue`,
+`run`, `merge`, `review`); `service.rs` only composes and delegates. The attach
+relay is the one exception: it returns a stream handle instead of a result
+struct.
 
 The CLI and MCP server are thin adapters:
 
@@ -581,32 +610,34 @@ Design goals: fast, predictable, scriptable, and helpful when it fails.
 
 - Every command has `--help` with one example and states the exit codes.
 - Human output is short and aligned. `--json` prints machine-readable JSON with
-the same fields as the MCP tool result.
-- `--repo <owner/repo>` narrows commands that can span repositories.
+  the same fields as the MCP tool result.
+- User-facing commands identify work by `<issue>` plus `--repo <owner/repo>`.
+  Infer the repo when only one repo or one matching active run exists. If the
+  choice is ambiguous, exit 2 and list the matching repos. A `run_id` is
+  internal and never typed by a user.
 - Errors are one plain sentence with the next step. Example:
-  `run 12 is already live; use 'lumen attach 12' or 'lumen cancel 12'`.
+  `issue 12 is already live; use 'lumen attach 12' or 'lumen cancel 12'`.
 - Exit codes: `0` success, `1` runtime error, `2` usage error, `3` blocked or
-  human action needed, `4` not found or no active run.
+  human action needed, `4` not found or no active run. Commands that display a
+  blocked issue or failed check return 3. `attach`, `nudge`, `logs`, `retry`,
+  and `cancel` return 4 when their target issue, run, or live session is absent.
 - `NO_COLOR` and `--no-color` disable color. Color is the only decoration.
 - Commands:
-  - `lumen shape <goal-or-issue>`: read-only planning session that writes task
-    drafts under `<state_dir>/drafts/`. Never edits code, creates issues, or
-    sets labels.
   - `lumen repo add <owner>/<repo> --validate './scripts/validate --tier pr'`
   - `lumen repo set <owner>/<repo> max_concurrent <n>`
   - `lumen config set global_max_concurrent <n>`
   - `lumen run`: claim issues up to both concurrency limits and spawn one child
     process per run. Exit after spawning.
   - `lumen run-issue <run_id>`: internal child entry point that runs one issue.
-  - `lumen watch`: loop and run ticks every 60 seconds (for foreground use).
-  - `lumen status`: show queue, active runs, phase, PR, age, global and
-    per-repo slot use.
-  - `lumen attach <issue>`: attach to a live agent session. Observe and nudge.
+  - `lumen status [--repo <owner/repo>] [--issue <n>]`: show repos and limits,
+    queue, active runs, phase, PR, age, lease state, and slot use.
+  - `lumen attach <issue> [--repo <owner/repo>]`: attach to a live agent
+    session. Observe and nudge.
   - `lumen attach --read-only <issue>`: observe only.
   - `lumen nudge <issue> <text>`: send one steering message to a live session.
-  - `lumen session <issue>`: open a stopped run's Pi session interactively.
-  - `lumen logs <issue> [--follow]`: show the local run log tail.
-  - `lumen retry <issue>`: clear a stuck lease and requeue.
+  - `lumen logs <issue> [--follow]`: show the local run log tail, including
+    recent agent events.
+  - `lumen retry <issue>`: expire the lease now so the next tick resumes.
   - `lumen cancel <issue>`: stop a run, clean worktree, remove `working`.
   - `lumen doctor`: verify `gh`, `git`, agent binary, state dir, labels, locks.
   - `lumen mcp`: run the MCP server on stdio.
@@ -619,22 +650,15 @@ extra auth layer. The MCP client spawns the process as the local user, so it
 has exactly the same permissions and state as the CLI. It needs no MCP SDK;
 write the small protocol subset in `mcp.rs` with `serde_json`.
 
-Tools, matching the CLI service calls:
+Tools, one per shared CLI operation:
 
 | Tool | Behavior | Mutation |
 |---|---|---|
-| `lumen_status` | Same data as `lumen status --json` | Read only |
-| `lumen_list_repos` | Repos and limits | Read only |
-| `lumen_list_runs` | Queue and runs, filter by repo or issue | Read only |
-| `lumen_get_run` | One run with phase, branch, PR, lease | Read only |
-| `lumen_read_log` | Tail N lines of a run log | Read only |
-| `lumen_read_session` | Recent readable agent events | Read only |
+| `lumen_status` | Same data as `lumen status --json`, optional repo/issue filter | Read only |
+| `lumen_read_log` | Tail N lines of a run log, including agent events | Read only |
 | `lumen_nudge` | Send one steer message to a live run | Yes |
-| `lumen_retry` | Clear a stuck lease and requeue | Yes |
+| `lumen_retry` | Expire the lease now so the next tick resumes | Yes |
 | `lumen_cancel` | Stop a run and clean up | Yes |
-| `lumen_shape` | Write task drafts for a goal | Yes, local files only |
-| `lumen_repo_add` | Add a repository | Yes |
-| `lumen_config_set` | Set global or per-repo limits | Yes |
 | `lumen_doctor` | Health report | Read only |
 
 Rules:
@@ -643,9 +667,9 @@ Rules:
   return the same result shape as the CLI.
 - Every mutation goes through the same service function as the CLI and writes
   the same audit line to the run log or state log, with client `cli` or `mcp`.
-- MCP tools do not stream interactive attach. They read recent events with
-  `lumen_read_session` and send direction with `lumen_nudge`. Live terminal
-  attach stays a CLI feature over the same Unix socket.
+- MCP tools do not stream interactive attach. They read the run log with
+  `lumen_read_log` and send direction with `lumen_nudge`. Live terminal attach
+  stays a CLI feature over the same Unix socket.
 - MCP errors use the protocol error response with a plain message and a
   code. Do not leak secrets, full agent prompts, or environment values.
 - Tool input schemas are small and explicit. No free-form shell command tool.
@@ -656,18 +680,23 @@ The CLI and MCP test suite asserts parity: for each shared operation, a CLI
 
 ### 10.4 Operations
 
-Install a user systemd service and timer with `lumen install-service`. The
-service runs `lumen run` under `timeout`, writes logs to journald, and sets an
-explicit PATH that includes the pinned agent binary. Use a file lock around
-each scheduler tick so a timer tick and a manual `lumen run` never overlap.
-The scheduler lock does not block the per-run child processes.
+Ship a user systemd service and timer file in the repository and document
+`systemctl --user enable --now`. The service runs `lumen run` under `timeout`,
+writes logs to journald, and sets an explicit PATH that includes each
+configured `agent_command`. Use a `flock` around each scheduler tick so a timer
+tick and a manual `lumen run` never overlap. The scheduler lock does not block
+per-run child processes. Each child run has its own timeout.
+
+Defaults, kept as constants in `config.rs` unless noted: poll 60s, lease 300s,
+heartbeat 30s, child timeout 3600s, review rounds 3. The only runtime setting is
+`global_max_concurrent`; `config set` rejects any unknown key as a usage error.
 
 Command rules:
 
 - All external calls go through two helpers: `git(...)` and `gh(...)`. Both
   return stdout, stderr, and exit code and log the command on failure.
 - Use `std::process::Command`, never a shell string, except when a configured
-  validation command is explicitly shell text run with `sh -c`.
+  validation or body check command is explicitly shell text run with `sh -c`.
 - Exit non-zero on an unrecoverable tick error. Let systemd record the failure.
 
 ## 11. Code Layout
@@ -676,23 +705,21 @@ Target size: under 4,000 lines of application code, not counting tests.
 
 ```text
 src/
-  main.rs        CLI parsing and command dispatch
-  config.rs      repo rows and defaults
-  service.rs     all operations used by both clients
+  main.rs        entry point and top-level dispatch
+  config.rs      constants and runtime setting defaults
+  service.rs     adapter-facing operations shared by both clients
   cli.rs         argv parsing, terminal and JSON output
   mcp.rs         stdio JSON-RPC server over service.rs
-  store.rs       SQLite schema, queries, leases
+  store.rs       SQLite schema, repo rows, queries, leases
   github.rs      gh wrappers: issues, labels, PRs, checks
   git.rs         git wrappers: fetch, worktree, branch, merge, cleanup
   queue.rs       poll, count slots, claim, resume, spawn children
   run.rs         the run_issue pipeline, top to bottom
-  agent.rs       Pi RPC child process, prompts, logs
-  session.rs     Unix socket relay for attach and nudge
-  shape.rs       read-only task-shaping session and draft writer
+  agent.rs       Pi RPC child, prompts, logs
+  session.rs     Unix socket bind/rebind and relay
   pr_body.rs     build, validate, update the PR body
   review.rs      reviewer prompt, verdict parsing, fix rounds
-  merge.rs       merge gate, risk gate, post-merge checks
-  prompts.rs     short embedded prompt strings
+  merge.rs       merge gate, classify_diff, risk gate, base push checks
 ```
 
 Rules:
@@ -701,9 +728,13 @@ Rules:
   with one crate.
 - No `unsafe`. No global mutable state. Pass a `Ctx` struct with paths and
   config down the call stack.
-- Prompts stay short. Put repository rules in the repository, not in the tool.
-- Every run writes one plain-text log file. The log has each command, exit
-  code, and phase transition.
+- Prompts stay short and live in `agent.rs` or `review.rs`. Put repository
+  rules in the repository, not in the tool.
+- Every run writes one plain-text record at `<state_dir>/runs/<run_id>/run.log`
+  with each command, exit code, phase transition, and nudge. stderr mirrors it
+  for journald.
+- `merge.rs::classify_diff` is the one owner of scope and risk classification.
+  Phase 2, the PR body, the reviewer, and the risk gate consume its report.
 - Tests use temporary directories and fake `git`/`gh` scripts on `PATH`. This
   tests the real process boundary without mocking Rust internals.
 
@@ -726,8 +757,8 @@ The MVP is done when all of these pass on a real repository:
    with evidence. Findings are fixed in bounded rounds.
 7. After 10 deliveries there are zero leftover Lumen worktrees or remote
    branches, and `main` has no Lumen merge commits.
-8. Each issue gets at most 3 comments total: optional start, review summary,
-   and final result or one blocked question.
+8. Each issue gets at most 2 comments total: one review summary or blocked
+   question, and one final result.
 9. Restarting the worker mid-run resumes the same branch and PR. It does not
    create duplicate PRs or duplicate comments.
 10. Blocked issues have one plain reason and one question, and resume cleanly
@@ -738,31 +769,22 @@ The MVP is done when all of these pass on a real repository:
     with one question and does not open a PR.
 13. A task that needs a new dependency or new module not named in the issue
     stops as `blocked` or goes to `human-review`, not straight to merge.
-14. `lumen shape` writes task drafts that include the section 3.3 contract, and
-    changes no repository file or GitHub label.
-15. With `global_max_concurrent = 2` and repo A at 2 and repo B at 1, three
+14. With `global_max_concurrent = 2` and repo A at 2 and repo B at 1, three
     eligible issues start together and no fourth starts until a slot frees.
     Two ticks racing at the same moment never exceed either limit.
-16. `lumen attach` shows live agent events and accepts a typed steer line.
+15. `lumen attach` shows live agent events and accepts a typed steer line.
     `lumen attach --read-only` shows events and rejects input. `lumen nudge
     <issue> "use the existing helper"` steers a live run. Detaching with Ctrl-]
-    leaves the run alive. A blocked run can be opened with `lumen session`.
-17. `lumen mcp` lists the tools, and each read tool returns the same JSON as the
+    leaves the run alive.
+16. `lumen mcp` lists the tools, and each read tool returns the same JSON as the
     matching CLI `--json` call on the same state. `lumen_nudge` steers a live
     run through the same socket as `lumen nudge`. No MCP tool runs an arbitrary
     shell command.
 
 ## 13. Open Questions
 
-- Merge strategy per repository: squash by default, allow merge commit when a
-  repository requires it.
 - Whether to support webhooks later, or stay on polling.
-- Whether `post_merge_commands` should be derived from workflow files
-  automatically or always configured explicitly.
 - Whether to support a second GitHub identity for formal review approvals.
 - Whether `lumen attach` should provide a full TUI or stay a plain line view.
-- Whether `lumen shape` should create draft GitHub issues on request or only
-  write local markdown files.
 - Whether to add MCP notifications for live run progress later, or keep the
   server request/response only.
-- Whether nudges from other local users should require an allowlist.
