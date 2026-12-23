@@ -162,7 +162,7 @@ pub fn auth_status() -> Result<(), LumenError> {
 }
 
 pub fn default_branch(repo: &str) -> Result<String, LumenError> {
-    let out = gh_ok(&["repo", "view", "--json", "defaultBranchRef"], Some(repo))?;
+    let out = gh_ok(&["repo", "view", repo, "--json", "defaultBranchRef"], None)?;
     let view: RawRepoView = parse_json("gh repo view", &out.stdout)?;
     let name = view
         .default_branch_ref
@@ -703,7 +703,7 @@ mod tests {
     use std::sync::MutexGuard;
 
     struct FakeGh {
-        _guard: MutexGuard<'static, ()>,
+        _guard: crate::test_support::PathGuard,
         _dir: tempfile::TempDir,
         log_path: PathBuf,
         original_path: Option<std::ffi::OsString>,
@@ -823,14 +823,7 @@ mod tests {
         assert_eq!(default_branch("owner/name").unwrap(), "trunk");
         assert_eq!(
             fake.only_call(),
-            vec![
-                "repo",
-                "view",
-                "--json",
-                "defaultBranchRef",
-                "--repo",
-                "owner/name"
-            ]
+            vec!["repo", "view", "owner/name", "--json", "defaultBranchRef"]
         );
     }
 

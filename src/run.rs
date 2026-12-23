@@ -1585,7 +1585,7 @@ mod tests {
     use crate::test_support::PATH_LOCK;
 
     struct FakePath {
-        _guard: MutexGuard<'static, ()>,
+        _guard: crate::test_support::PathGuard,
         old: Option<OsString>,
     }
 
