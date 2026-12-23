@@ -1,12 +1,29 @@
+use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent::RunLog;
-use crate::config::Ctx;
+use crate::agent::{
+    build_continuation_prompt, build_implement_prompt, AgentResult, AgentSession,
+    AgentSessionConfig, Question, RunLog,
+};
+use crate::config::{
+    ensure_private_dir, is_active_phase, Ctx, CHILD_TIMEOUT_SECS, COMMENT_MARKER_PREFIX,
+    HEARTBEAT_SECS, LABEL_BLOCKED, LABEL_READY, LABEL_WORKING, LEASE_SECS, PHASE_BLOCKED,
+    PHASE_CLAIM, PHASE_DONE, PHASE_FIX, PHASE_IMPLEMENT, PHASE_MERGE, PHASE_PR, PHASE_PREPARE,
+    PHASE_REVIEW,
+};
 use crate::error::LumenError;
+use crate::git;
+use crate::github;
+use crate::merge;
+use crate::store::{Repo, Run, Store};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandResult {
@@ -17,6 +34,14 @@ pub struct CommandResult {
 }
 
 const MAX_LOG_OUTPUT_BYTES: usize = 4000;
+const REQUIRED_SECTIONS: [&str; 6] = [
+    "Problem",
+    "Expected behavior",
+    "Acceptance criteria",
+    "Decisions already made",
+    "Out of scope",
+    "Verification",
+];
 
 fn bounded(text: &str) -> String {
     if text.len() <= MAX_LOG_OUTPUT_BYTES {
@@ -27,6 +52,13 @@ fn bounded(text: &str) -> String {
         end -= 1;
     }
     format!("{}\n...[truncated]", &text[..end])
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 pub fn run_shell(
@@ -83,6 +115,638 @@ pub fn run_shell(
     })
 }
 
+pub fn missing_contract_sections(body: &str) -> Vec<&'static str> {
+    REQUIRED_SECTIONS
+        .iter()
+        .copied()
+        .filter(|heading| merge::parse_issue_section(body, &[heading]).is_none())
+        .collect()
+}
+
+fn parse_json_vec(value: &Option<String>, what: &str) -> Result<Vec<String>, LumenError> {
+    match value {
+        None => Ok(Vec::new()),
+        Some(text) if text.trim().is_empty() => Ok(Vec::new()),
+        Some(text) => serde_json::from_str(text)
+            .map_err(|e| LumenError::Runtime(format!("could not parse {what}: {e}"))),
+    }
+}
+
+fn rule_files(repo_root: &Path) -> Vec<String> {
+    let mut candidates = vec![
+        "AGENTS.md",
+        "CONTRIBUTING",
+        "CONTRIBUTING.md",
+        ".github/CONTRIBUTING.md",
+        "docs/ai-policy.md",
+        "AI_POLICY.md",
+        ".github/pull_request_template.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "docs/pull_request_template.md",
+        "PULL_REQUEST_TEMPLATE.md",
+        "pull_request_template.md",
+        "validation.yaml",
+        "validation.yml",
+        "Makefile",
+        "justfile",
+        "package.json",
+        "Cargo.toml",
+    ]
+    .into_iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>();
+    let workflows = repo_root.join(".github/workflows");
+    if let Ok(entries) = fs::read_dir(&workflows) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .map(|name| format!(".github/workflows/{name}"))
+            .collect();
+        names.sort();
+        candidates.extend(names);
+    }
+    candidates
+        .into_iter()
+        .filter(|rel| repo_root.join(rel).is_file())
+        .collect()
+}
+
+fn section_or_empty(body: &str, heading: &str) -> String {
+    merge::parse_issue_section(body, &[heading])
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn build_plan(
+    repo_name: &str,
+    issue_number: i64,
+    issue_body: &str,
+    repo: &Repo,
+    rules: &[String],
+) -> String {
+    let scope = merge::parse_task_scope(issue_body);
+    let files_to_change = if scope.files_or_areas.is_empty() {
+        "To be identified inside the task contract".to_string()
+    } else {
+        scope
+            .files_or_areas
+            .iter()
+            .map(|e| format!("- {e}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let allowed_areas = if scope.files_or_areas.is_empty() {
+        "None".to_string()
+    } else {
+        scope.files_or_areas.join("\n")
+    };
+    let allowed_new = if scope.allowed_new_files.is_empty() {
+        "None".to_string()
+    } else {
+        scope.allowed_new_files.join("\n")
+    };
+    let verification = section_or_empty(issue_body, "Verification");
+    let mut plan = String::new();
+    plan.push_str(&format!("# Plan: {repo_name} issue #{issue_number}\n\n"));
+    plan.push_str("## Acceptance criteria\n");
+    plan.push_str(&section_or_empty(issue_body, "Acceptance criteria"));
+    plan.push_str("\n\n## Decisions already made\n");
+    plan.push_str(&section_or_empty(issue_body, "Decisions already made"));
+    plan.push_str("\n\n## Out of scope\n");
+    plan.push_str(&section_or_empty(issue_body, "Out of scope"));
+    plan.push_str("\n\n## Allowed files or areas\n");
+    plan.push_str(&allowed_areas);
+    plan.push_str("\n\n## Allowed new files or symbols\n");
+    plan.push_str(&allowed_new);
+    plan.push_str("\n\n## Files to change\n");
+    plan.push_str(&files_to_change);
+    plan.push_str("\n\n## Verification commands\n");
+    plan.push_str(&format!("- {}\n", repo.validate_command));
+    if !verification.is_empty() {
+        plan.push_str(&verification);
+        plan.push('\n');
+    }
+    plan.push_str("\n## Repository rules read\n");
+    if rules.is_empty() {
+        plan.push_str("None\n");
+    } else {
+        for rule in rules {
+            plan.push_str(&format!("- {rule}\n"));
+        }
+    }
+    plan.push_str("\n## Risks and unknowns\n");
+    plan.push_str("- Design gaps must stop as blocked instead of guessing.\n");
+    if scope.has_files_or_areas {
+        plan.push_str("- New files outside the allowed files or areas are out of scope.\n");
+    } else {
+        plan.push_str("- New files outside directories touched by the diff are out of scope.\n");
+    }
+    plan
+}
+
+fn unique_question_comment(comments: &[github::IssueComment]) -> Option<&github::IssueComment> {
+    comments.iter().find(|comment| {
+        comment.body.contains(COMMENT_MARKER_PREFIX) && comment.body.contains(":blocked -->")
+    })
+}
+
+fn blocked_comment_body(
+    run_id: i64,
+    issue: i64,
+    reason: &str,
+    question: &Question,
+    log_path: &Path,
+) -> String {
+    let mut body = String::new();
+    body.push_str(reason.trim());
+    body.push_str("\n\n");
+    body.push_str(question.summary.trim());
+    body.push_str("\n\nOptions:\n");
+    for (index, option) in question.options.iter().enumerate() {
+        let marker = if index == question.recommended {
+            " (recommended)"
+        } else {
+            ""
+        };
+        body.push_str(&format!("{}. {option}{marker}\n", index + 1));
+    }
+    body.push_str(&format!(
+        "\nLog file: `{}`\nUse `lumen logs {issue}` to read the tail.\n\n{}\
+run={run_id}:blocked -->",
+        log_path.display(),
+        COMMENT_MARKER_PREFIX
+    ));
+    body
+}
+
+pub fn cleanup_run_dir_artifacts(ctx: &Ctx, run_id: i64) {
+    let _ = fs::remove_file(ctx.pid_path(run_id));
+}
+
+fn cleanup_run_worktree(ctx: &Ctx, repo: &str, run: &Run) -> Result<(), LumenError> {
+    if let Ok(path) = ctx.worktree_path(repo, run.issue, run.id) {
+        if path.exists() {
+            let _ = git::remove_worktree(ctx, repo, &path);
+        }
+    }
+    let _ = git::delete_local_branch(ctx, repo, &run.branch);
+    let _ = git::delete_remote_branch(ctx, repo, &run.branch);
+    Ok(())
+}
+
+fn prune_after_run(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &str,
+    skip_run_id: i64,
+) -> Result<(), LumenError> {
+    let mut keep_paths = Vec::new();
+    let mut keep_branches = Vec::new();
+    let all_runs = store.list_unfinished_runs()?;
+    for run in all_runs {
+        if run.id == skip_run_id {
+            continue;
+        }
+        if let Ok(path) = ctx.worktree_path(&run.repo, run.issue, run.id) {
+            keep_paths.push(path);
+        }
+        keep_branches.push(run.branch.clone());
+    }
+    git::prune_stale(ctx, repo, &keep_paths, &keep_branches)
+}
+
+fn block_flow(
+    ctx: &Ctx,
+    store: &Store,
+    log: &RunLog,
+    run: &Run,
+    reason: &str,
+    question: &Question,
+) -> Result<(), LumenError> {
+    log.decision(&format!("blocked: {reason}"));
+    log.log(&format!("question: {}", question.summary));
+    store.block_run(run.id, reason)?;
+    github::edit_issue_labels(
+        &run.repo,
+        run.issue,
+        &[LABEL_BLOCKED],
+        &[LABEL_READY, LABEL_WORKING],
+    )?;
+    let comments = github::list_comments(&run.repo, run.issue)?;
+    let body = blocked_comment_body(run.id, run.issue, reason, question, &ctx.log_path(run.id));
+    match unique_question_comment(&comments) {
+        Some(existing) => github::update_comment(&run.repo, &existing.id, &body)?,
+        None => github::create_comment(&run.repo, run.issue, &body)?,
+    }
+    if run.pr_number.is_none() {
+        cleanup_run_worktree(ctx, &run.repo, run)?;
+        prune_after_run(ctx, store, &run.repo, run.id)?;
+    }
+    Ok(())
+}
+
+struct LeaseMonitor {
+    stop: Arc<AtomicBool>,
+    signal: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    timed_out: Arc<AtomicBool>,
+}
+
+impl LeaseMonitor {
+    fn start(
+        ctx: Ctx,
+        run_id: i64,
+        log: RunLog,
+        agent_pid: Arc<AtomicU32>,
+    ) -> Result<Self, LumenError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&signal));
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&signal));
+        let stop_thread = Arc::clone(&stop);
+        let signal_thread = Arc::clone(&signal);
+        let handle = thread::spawn(move || {
+            let store = match Store::open(&ctx) {
+                Ok(store) => store,
+                Err(_) => return,
+            };
+            let cancel_path = ctx.run_dir(run_id).join("cancel");
+            let mut last_heartbeat = Instant::now();
+            loop {
+                if stop_thread.load(Ordering::SeqCst) {
+                    break;
+                }
+                let now = now_unix();
+                if signal_thread.load(Ordering::SeqCst) || cancel_path.exists() {
+                    signal_thread.store(true, Ordering::SeqCst);
+                    log.log("signal or cancel received; stopping agent and expiring lease");
+                    let pid = agent_pid.load(Ordering::SeqCst);
+                    if pid != 0 {
+                        let _ = Command::new("kill")
+                            .arg("-TERM")
+                            .arg(pid.to_string())
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    let _ = store.set_run_lease(run_id, now);
+                    break;
+                }
+                if last_heartbeat.elapsed() >= Duration::from_secs(HEARTBEAT_SECS) {
+                    let _ = store.set_run_lease(run_id, now + LEASE_SECS);
+                    last_heartbeat = Instant::now();
+                }
+                let elapsed = last_heartbeat.elapsed();
+                let sleep_for = Duration::from_secs(HEARTBEAT_SECS)
+                    .saturating_sub(elapsed)
+                    .min(Duration::from_secs(1));
+                thread::sleep(sleep_for);
+            }
+        });
+        Ok(Self {
+            stop,
+            signal,
+            handle: Some(handle),
+            timed_out,
+        })
+    }
+
+    fn finish(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn was_interrupted(&self) -> bool {
+        self.signal.load(Ordering::SeqCst) || self.timed_out.load(Ordering::SeqCst)
+    }
+}
+
+fn start_agent_session(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    workdir: &Path,
+    log: &RunLog,
+    agent_pid: &Arc<AtomicU32>,
+) -> Result<AgentSession, LumenError> {
+    let session = AgentSession::spawn(
+        ctx,
+        &AgentSessionConfig {
+            run_id: run.id,
+            repo: run.repo.clone(),
+            issue: run.issue,
+            agent_command: repo.agent_command.clone(),
+            workdir: workdir.to_path_buf(),
+            resume_session_id: run.session_id.clone(),
+        },
+        log.clone(),
+        None,
+    )?;
+    store.set_run_session_id(run.id, session.session_id())?;
+    if let Some(pid) = session.pid() {
+        agent_pid.store(pid, Ordering::SeqCst);
+    }
+    Ok(session)
+}
+
+fn correct_worktree(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    log: &RunLog,
+    session: &AgentSession,
+    workdir: &Path,
+    title: &str,
+) -> Result<(), LumenError> {
+    let mut corrected = false;
+    if !git::clean_status(workdir)? {
+        let prompt = format!(
+            "The worktree has uncommitted changes. Commit intended changes or remove artifacts, then return the required JSON result line."
+        );
+        let _ = session.run_structured_turn(&prompt, Duration::from_secs(CHILD_TIMEOUT_SECS));
+        corrected = true;
+        if !git::clean_status(workdir)? {
+            log.log("worktree is still dirty; committing all changes");
+            let status = git::git(&["status", "--porcelain"], workdir)?;
+            if !status.stdout.trim().is_empty() {
+                let _ = git::git(&["add", "-A"], workdir)?;
+                let message = format!("Issue #{}: {title}", run.issue);
+                let _ = git::git(&["commit", "-m", &message], workdir)?;
+            }
+        }
+    }
+    let base_sha = run
+        .base_sha
+        .clone()
+        .ok_or_else(|| LumenError::Runtime("run has no base SHA".to_string()))?;
+    if git::commit_count(workdir, &base_sha)? == 0 {
+        if !corrected {
+            let prompt = "There are no commits for the task. Implement and commit the task, then return the required JSON result line.";
+            let _ = session.run_structured_turn(prompt, Duration::from_secs(CHILD_TIMEOUT_SECS));
+        }
+        if git::commit_count(workdir, &base_sha)? == 0 {
+            let question = Question {
+                summary:
+                    "The worktree has no commits for this task. Should I retry or clarify the task?"
+                        .to_string(),
+                options: vec![
+                    "Retry".to_string(),
+                    "Clarify the task".to_string(),
+                    "Cancel".to_string(),
+                ],
+                recommended: 0,
+            };
+            block_flow(
+                ctx,
+                store,
+                log,
+                run,
+                "the agent produced no commits",
+                &question,
+            )?;
+            return Err(LumenError::Blocked(
+                "the agent produced no commits".to_string(),
+            ));
+        }
+    }
+    let head = git::head_sha(workdir)?;
+    store.set_run_head_sha(run.id, &head)?;
+    Ok(())
+}
+
+pub fn run_issue(ctx: &Ctx, run_id: i64) -> Result<(), LumenError> {
+    let store = Store::open(ctx)?;
+    let Some(run) = store.get_run(run_id)? else {
+        return Err(LumenError::NotFound(format!("run {run_id} not found")));
+    };
+    if !is_active_phase(&run.phase) {
+        return Ok(());
+    }
+    let Some(repo) = store.get_repo(&run.repo)? else {
+        return Err(LumenError::NotFound(format!(
+            "repository '{}' not found",
+            run.repo
+        )));
+    };
+    ctx.ensure_run_dir(run_id)?;
+    let log = RunLog::open(ctx.log_path(run_id))?;
+    let _ = fs::write(ctx.pid_path(run_id), format!("{}\n", std::process::id()));
+    let result = run_issue_inner(ctx, &store, &repo, &run, &log);
+    cleanup_run_dir_artifacts(ctx, run_id);
+    result
+}
+
+fn run_issue_inner(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    initial_run: &Run,
+    log: &RunLog,
+) -> Result<(), LumenError> {
+    let mut run = initial_run.clone();
+
+    // Claim phase.
+    if run.phase == PHASE_CLAIM {
+        log.phase(PHASE_CLAIM);
+        git::ensure_clone(ctx, &run.repo)?;
+        git::fetch_origin(ctx, &run.repo)?;
+        store.set_run_phase(run.id, PHASE_PREPARE)?;
+        run.phase = PHASE_PREPARE.to_string();
+    }
+
+    // Prepare phase.
+    if run.phase == PHASE_PREPARE {
+        log.phase(PHASE_PREPARE);
+        let details = github::issue_details(&run.repo, run.issue)?;
+        let missing = missing_contract_sections(&details.body);
+        if !missing.is_empty() {
+            let reason = format!(
+                "issue is missing required contract sections: {}",
+                missing.join(", ")
+            );
+            let question = Question {
+                summary: format!(
+                    "Add the missing contract sections ({}) to the issue. Should I continue after you update it?",
+                    missing.join(", ")
+                ),
+                options: vec!["I will update the issue".to_string(), "Cancel".to_string()],
+                recommended: 0,
+            };
+            block_flow(ctx, store, log, &run, &reason, &question)?;
+            return Ok(());
+        }
+        let clone = ctx.repo_dir(&run.repo)?;
+        let rules = rule_files(&clone);
+        let plan = build_plan(&run.repo, run.issue, &details.body, repo, &rules);
+        fs::write(ctx.plan_path(run.id), plan)
+            .map_err(|e| LumenError::Runtime(format!("could not write plan: {e}")))?;
+        store.set_run_phase(run.id, PHASE_IMPLEMENT)?;
+        run.phase = PHASE_IMPLEMENT.to_string();
+    }
+
+    // Implement phase.
+    if run.phase == PHASE_IMPLEMENT {
+        log.phase(PHASE_IMPLEMENT);
+        let details = github::issue_details(&run.repo, run.issue)?;
+        let workdir = ctx.worktree_path(&run.repo, run.issue, run.id)?;
+        if !workdir.exists() {
+            if git::branch_exists(ctx, &run.repo, &run.branch)? {
+                git::worktree_add_existing(ctx, &run.repo, &run.branch, &workdir)?;
+            } else {
+                git::worktree_add(ctx, &run.repo, &run.branch, &workdir, &repo.base_branch)?;
+            }
+        }
+        if run.base_sha.is_none() {
+            let base_sha = git::rev_parse(&workdir, &format!("origin/{}", repo.base_branch))?;
+            store.set_run_base_sha(run.id, &base_sha)?;
+            run.base_sha = Some(base_sha);
+        }
+        let agent_pid = Arc::new(AtomicU32::new(0));
+        let monitor =
+            LeaseMonitor::start(ctx.clone(), run.id, log.clone(), Arc::clone(&agent_pid))?;
+        let session = start_agent_session(ctx, store, repo, &run, &workdir, log, &agent_pid)?;
+        let prompt = if run.session_id.is_some() {
+            build_continuation_prompt(&run.repo, run.issue, ctx.plan_path(run.id), &workdir)
+        } else {
+            build_implement_prompt(&run.repo, run.issue, ctx.plan_path(run.id), &workdir)
+        };
+        let turn = session.run_structured_turn(&prompt, Duration::from_secs(CHILD_TIMEOUT_SECS));
+        let interrupted = monitor.was_interrupted();
+        monitor.finish();
+        let result = match turn {
+            Ok(result) => result,
+            Err(err) => {
+                if interrupted {
+                    let _ = session.shutdown();
+                    return Ok(());
+                }
+                let _ = session.shutdown();
+                return Err(err);
+            }
+        };
+        match result {
+            AgentResult::Blocked { reason, question } => {
+                let _ = session.shutdown();
+                block_flow(ctx, store, log, &run, &reason, &question)?;
+                return Ok(());
+            }
+            AgentResult::NeedsSplit {
+                reason,
+                proposed_split,
+            } => {
+                let _ = session.shutdown();
+                let block_reason = format!("needs split: {reason}");
+                let question = Question {
+                    summary: format!(
+                        "This task is too large for one PR. Proposed split: {proposed_split}. Should I split it as proposed?"
+                    ),
+                    options: vec![
+                        "Split as proposed".to_string(),
+                        "Keep as one issue".to_string(),
+                        "Cancel".to_string(),
+                    ],
+                    recommended: 0,
+                };
+                block_flow(ctx, store, log, &run, &block_reason, &question)?;
+                return Ok(());
+            }
+            AgentResult::Done { .. } => {}
+        }
+        let corrected = correct_worktree(
+            ctx,
+            store,
+            repo,
+            &run,
+            log,
+            &session,
+            &workdir,
+            &details.title,
+        );
+        let _ = session.shutdown();
+        if let Err(err) = corrected {
+            if matches!(err, LumenError::Blocked(_)) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        run.head_sha = store.get_run(run.id)?.and_then(|r| r.head_sha);
+        let base_sha = run.base_sha.clone().unwrap_or_default();
+        let head_sha = run.head_sha.clone().unwrap_or_default();
+        let high_risk = parse_json_vec(&repo.high_risk_paths, "high risk paths")?;
+        let report = merge::classify_diff(
+            ctx,
+            &run.repo,
+            &base_sha,
+            &head_sha,
+            &details.body,
+            &high_risk,
+            repo.max_auto_diff_lines.max(0) as u32,
+        )?;
+        let violation = !report.out_of_scope_new_files.is_empty()
+            || !report.unplanned_abstractions.is_empty()
+            || !report.new_dependencies.is_empty()
+            || !report.public_contract_changes.is_empty();
+        if violation {
+            let mut parts = Vec::new();
+            if !report.out_of_scope_new_files.is_empty() {
+                parts.push(format!(
+                    "new files outside scope: {}",
+                    report.out_of_scope_new_files.join(", ")
+                ));
+            }
+            if !report.unplanned_abstractions.is_empty() {
+                parts.push(format!(
+                    "unplanned abstractions: {}",
+                    report.unplanned_abstractions.join(", ")
+                ));
+            }
+            if !report.new_dependencies.is_empty() {
+                parts.push(format!(
+                    "unauthorized dependencies: {}",
+                    report.new_dependencies.join(", ")
+                ));
+            }
+            if !report.public_contract_changes.is_empty() {
+                parts.push(format!(
+                    "public contract changes: {}",
+                    report.public_contract_changes.join(", ")
+                ));
+            }
+            let reason = format!("scope violation: {}", parts.join("; "));
+            let question = Question {
+                summary: "The diff contains changes outside the task scope. Should I allow them in scope or remove them?".to_string(),
+                options: vec![
+                    "Allow in scope".to_string(),
+                    "Remove the change".to_string(),
+                    "Cancel".to_string(),
+                ],
+                recommended: 1,
+            };
+            block_flow(ctx, store, log, &run, &reason, &question)?;
+            return Ok(());
+        }
+        store.set_run_phase(run.id, PHASE_PR)?;
+        run.phase = PHASE_PR.to_string();
+        return Ok(());
+    }
+
+    match run.phase.as_str() {
+        PHASE_PR | PHASE_REVIEW | PHASE_FIX | PHASE_MERGE => Err(LumenError::Runtime(format!(
+            "phase '{}' is not implemented yet",
+            run.phase
+        ))),
+        PHASE_DONE | PHASE_BLOCKED => Ok(()),
+        other => Err(LumenError::Runtime(format!("unknown run phase '{other}'"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +772,363 @@ mod tests {
         let log = RunLog::open(tmp.path().join("run.log")).unwrap();
         let result = run_shell(&ctx, &log, tmp.path(), "exit 7", 5, None).unwrap();
         assert_eq!(result.exit_code, 7);
+    }
+
+    #[test]
+    fn contract_check_lists_missing_sections() {
+        let body = "## Problem\nx\n## Expected behavior\ny\n";
+        let missing = missing_contract_sections(body);
+        assert!(missing.contains(&"Acceptance criteria"));
+        assert!(missing.contains(&"Verification"));
+        let full = "## Problem\nx\n## Expected behavior\ny\n## Acceptance criteria\nz\n## Decisions already made\nd\n## Out of scope\no\n## Verification\nv\n";
+        assert!(missing_contract_sections(full).is_empty());
+    }
+
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::MutexGuard;
+
+    use crate::store::NewRepo;
+    use crate::test_support::PATH_LOCK;
+
+    struct FakePath {
+        _guard: MutexGuard<'static, ()>,
+        old: Option<OsString>,
+    }
+
+    impl FakePath {
+        fn new(dir: &Path) -> Self {
+            let guard = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::env::var_os("PATH");
+            let mut paths = vec![dir.as_os_str().to_os_string()];
+            if let Some(old) = &old {
+                paths.extend(std::env::split_paths(old).map(|p| p.into_os_string()));
+            }
+            std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+            Self { _guard: guard, old }
+        }
+    }
+
+    impl Drop for FakePath {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(old) => std::env::set_var("PATH", old),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+
+    fn run_git(cwd: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    struct Fixture {
+        tmp: tempfile::TempDir,
+        ctx: Ctx,
+        store: Store,
+        gh_log: PathBuf,
+        gh_dir: PathBuf,
+        pi_script: PathBuf,
+        pi_argv_log: PathBuf,
+        run_id: i64,
+        _path: FakePath,
+    }
+
+    fn valid_body(extra_scope: bool) -> String {
+        let mut body = "## Problem\nMissing feature.\n\n## Expected behavior\nAdd it.\n\n## Acceptance criteria\n- It works.\n\n## Decisions already made\nUse std.\n\n## Out of scope\nNothing.\n\n## Verification\n- cargo test\n".to_string();
+        if extra_scope {
+            body.push_str("\n## Files or areas\n- src/\n");
+        }
+        body
+    }
+
+    fn make_gh(dir: &Path, issue_json: &str, comments_json: &str, log: &Path) -> PathBuf {
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1 $2\" in\n  \"issue view\") cat <<'EOF'\n{}\nEOF\n    ;;\n  \"issue edit\") exit 0 ;;\n  \"api \"*)\n    case \"$2\" in\n      *\"per_page=100\"*) cat <<'EOF'\n{}\nEOF\n        ;;\n      *\"/comments\") exit 0 ;;\n      *\"/issues/comments/\"*) exit 0 ;;\n    esac ;;\nesac\nexit 0\n",
+            log.display(),
+            issue_json,
+            comments_json
+        );
+        let path = dir.join("gh");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn make_pi(dir: &Path, action: &str, result_json: &str, argv_log: &Path) -> PathBuf {
+        let result_literal = serde_json::to_string(result_json).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncount=0\nresult='{}'\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*)\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{\"sessionId\":\"sess-1\",\"sessionFile\":\"/tmp/sess.jsonl\"}}}}\\n' \"$id\" ;;\n    *'\"type\":\"prompt\"'*)\n      count=$((count+1))\n      if [ \"$count\" = \"1\" ]; then\n        {action}\n      fi\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{}}}}\\n' \"$id\"\n      printf '{{\"type\":\"agent_settled\"}}\\n' ;;\n    *'\"type\":\"get_last_assistant_text\"'*)\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{\"text\":%s}}}}\\n' \"$id\" \"$result\" ;;\n  esac\ndone\n",
+            argv_log.display(),
+            result_literal
+        );
+        let path = dir.join("pi");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn setup(
+        issue_body: &str,
+        comments_json: &str,
+        pi_action: &str,
+        result_json: &str,
+        extra_scope: bool,
+    ) -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let ctx = Ctx::with_state_dir(&state);
+        let remote = tmp.path().join("remote.git");
+        let seed = tmp.path().join("seed");
+        fs::create_dir_all(&seed).unwrap();
+        run_git(
+            tmp.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        run_git(&seed, &["init", "-q", "-b", "main"]);
+        run_git(&seed, &["config", "user.name", "Test"]);
+        run_git(&seed, &["config", "user.email", "test@example.com"]);
+        fs::write(seed.join("README.md"), "hello\n").unwrap();
+        run_git(&seed, &["add", "."]);
+        run_git(&seed, &["commit", "-q", "-m", "initial"]);
+        run_git(
+            &seed,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        run_git(&seed, &["push", "-q", "origin", "main"]);
+        let clone = ctx.repo_dir("o/r").unwrap();
+        fs::create_dir_all(clone.parent().unwrap()).unwrap();
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        run_git(&clone, &["config", "user.name", "Test"]);
+        run_git(&clone, &["config", "user.email", "test@example.com"]);
+
+        let gh_dir = tmp.path().join("bin");
+        fs::create_dir_all(&gh_dir).unwrap();
+        let gh_log = tmp.path().join("gh.log");
+        let issue_json = serde_json::json!({
+            "title": "Add the feature",
+            "body": issue_body,
+            "state": "OPEN",
+            "labels": [],
+            "comments": [],
+        })
+        .to_string();
+        make_gh(&gh_dir, &issue_json, comments_json, &gh_log);
+        let pi_argv_log = tmp.path().join("pi-argv.log");
+        let pi_script = make_pi(&gh_dir, pi_action, result_json, &pi_argv_log);
+        let path = FakePath::new(&gh_dir);
+
+        let store = Store::open(&ctx).unwrap();
+        let mut repo = NewRepo::new("o/r", "main", "true");
+        repo.agent_command = Some(pi_script.display().to_string());
+        repo.ready_label = Some("ready".to_string());
+        store.insert_repo(&repo).unwrap();
+        let now = now_unix();
+        let branch = git::branch_name(1, "Add the feature");
+        let run_id = store
+            .insert_run("o/r", 1, &branch, now + LEASE_SECS, now)
+            .unwrap();
+        let _ = extra_scope;
+        Fixture {
+            tmp,
+            ctx,
+            store,
+            gh_log,
+            gh_dir,
+            pi_script,
+            pi_argv_log,
+            run_id,
+            _path: path,
+        }
+    }
+
+    #[test]
+    fn vague_issue_blocks_without_pr_and_cleans_up() {
+        let body = "## Problem\nfix papercuts\n";
+        let fix = setup(
+            body,
+            "[]",
+            ":",
+            "{\"status\":\"done\",\"summary\":\"ok\"}",
+            false,
+        );
+        run_issue(&fix.ctx, fix.run_id).unwrap();
+        let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
+        assert_eq!(run.phase, "blocked");
+        assert!(run
+            .blocked_reason
+            .unwrap()
+            .contains("missing required contract"));
+        let gh = fs::read_to_string(&fix.gh_log).unwrap();
+        assert!(gh.contains("--add-label blocked"));
+        assert!(gh.contains("--remove-label ready,working"));
+        assert!(gh.contains("--method POST"));
+        assert!(!gh.contains("pr create"));
+        let branch = git::branch_name(1, "Add the feature");
+        assert!(!git::branch_exists(&fix.ctx, "o/r", &branch).unwrap());
+        assert!(!fix
+            .ctx
+            .worktree_path("o/r", 1, fix.run_id)
+            .unwrap()
+            .exists());
+    }
+
+    #[test]
+    fn blocked_comment_updates_existing_marker_instead_of_posting_again() {
+        let body = "## Problem\nx\n";
+        let existing = serde_json::json!([{
+            "id": "77",
+            "user": {"login": "lumen"},
+            "body": "old\n<!-- lumen:run=1:blocked -->",
+            "created_at": "2026-01-01T00:00:00Z"
+        }])
+        .to_string();
+        let fix = setup(
+            body,
+            &existing,
+            ":",
+            "{\"status\":\"done\",\"summary\":\"ok\"}",
+            false,
+        );
+        run_issue(&fix.ctx, fix.run_id).unwrap();
+        let gh = fs::read_to_string(&fix.gh_log).unwrap();
+        assert!(gh.contains("--method PATCH"));
+        assert!(gh.contains("issues/comments/77"));
+        assert!(!gh.contains("--method POST"));
+    }
+
+    #[test]
+    fn valid_issue_writes_plan_and_creates_pr_phase_after_agent_commit() {
+        let action = "printf 'fn add(a: i32, b: i32) -> i32 { a + b }\\n' > src_lib.rs; mkdir -p src; mv src_lib.rs src/lib.rs; git add -A; git commit -q -m 'Add feature'";
+        let fix = setup(
+            &valid_body(true),
+            "[]",
+            action,
+            "{\"status\":\"done\",\"summary\":\"added\"}",
+            true,
+        );
+        run_issue(&fix.ctx, fix.run_id).unwrap();
+        let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
+        assert_eq!(run.phase, "pr");
+        let plan = fs::read_to_string(fix.ctx.plan_path(fix.run_id)).unwrap();
+        for heading in [
+            "# Plan: o/r issue #1",
+            "## Acceptance criteria",
+            "## Decisions already made",
+            "## Out of scope",
+            "## Allowed files or areas",
+            "## Allowed new files or symbols",
+            "## Files to change",
+            "## Verification commands",
+            "## Repository rules read",
+            "## Risks and unknowns",
+        ] {
+            assert!(plan.contains(heading), "plan missing {heading}");
+        }
+        assert!(plan.contains("It works."));
+        assert!(plan.contains("true"));
+        assert!(run.head_sha.is_some());
+        assert!(run.base_sha.is_some());
+        let log = fs::read_to_string(fix.ctx.log_path(fix.run_id)).unwrap();
+        assert!(log.contains("phase=implement"));
+    }
+
+    #[test]
+    fn out_of_scope_new_file_blocks_with_question() {
+        let action = "mkdir -p other; printf 'x\\n' > other/file.txt; git add -A; git commit -q -m 'Out of scope'";
+        let fix = setup(
+            &valid_body(true),
+            "[]",
+            action,
+            "{\"status\":\"done\",\"summary\":\"done\"}",
+            true,
+        );
+        run_issue(&fix.ctx, fix.run_id).unwrap();
+        let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
+        assert_eq!(run.phase, "blocked");
+        assert!(run.blocked_reason.unwrap().contains("scope violation"));
+        let log = fs::read_to_string(fix.ctx.log_path(fix.run_id)).unwrap();
+        assert!(log.contains("question:"));
+    }
+
+    #[test]
+    fn needs_split_blocks_with_proposed_split() {
+        let result = "{\"status\":\"needs_split\",\"reason\":\"too large\",\"proposed_split\":\"part one and part two\"}";
+        let fix = setup(&valid_body(false), "[]", ":", result, false);
+        run_issue(&fix.ctx, fix.run_id).unwrap();
+        let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
+        assert_eq!(run.phase, "blocked");
+        assert!(run.blocked_reason.unwrap().contains("needs split"));
+        let log = fs::read_to_string(fix.ctx.log_path(fix.run_id)).unwrap();
+        assert!(log.contains("part one and part two"));
+    }
+
+    #[test]
+    fn dirty_worktree_gets_correction_or_fallback_commit() {
+        let action = "mkdir -p src; printf 'fn x() {}\\n' > src/lib.rs; git add -A; git commit -q -m 'First commit'; printf 'dirty\\n' > src/scratch.txt";
+        let fix = setup(
+            &valid_body(true),
+            "[]",
+            action,
+            "{\"status\":\"done\",\"summary\":\"done\"}",
+            true,
+        );
+        run_issue(&fix.ctx, fix.run_id).unwrap();
+        let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
+        assert_eq!(run.phase, "pr");
+        let worktree = fix.ctx.worktree_path("o/r", 1, fix.run_id).unwrap();
+        assert!(git::clean_status(&worktree).unwrap());
+    }
+
+    #[test]
+    fn cancel_file_stops_run_and_expires_lease() {
+        let action = "sleep 5";
+        let fix = setup(
+            &valid_body(true),
+            "[]",
+            action,
+            "{\"status\":\"done\",\"summary\":\"done\"}",
+            true,
+        );
+        let cancel = fix.ctx.run_dir(fix.run_id).join("cancel");
+        fs::create_dir_all(cancel.parent().unwrap()).unwrap();
+        let cancel_thread = thread::spawn({
+            let run_dir = fix.ctx.run_dir(fix.run_id);
+            move || {
+                thread::sleep(Duration::from_millis(300));
+                let _ = fs::write(run_dir.join("cancel"), "stop\n");
+            }
+        });
+        run_issue(&fix.ctx, fix.run_id).unwrap();
+        cancel_thread.join().unwrap();
+        let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
+        assert_eq!(run.phase, "implement");
+        assert!(run.lease_until <= now_unix());
     }
 }

@@ -1097,11 +1097,10 @@ fn result_protocol() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::PATH_LOCK;
     use std::io::Cursor;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex as StdMutex;
-
-    static PATH_LOCK: StdMutex<()> = StdMutex::new(());
 
     fn fake_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
