@@ -360,11 +360,6 @@ pub fn list_remote_lumen_branches(ctx: &Ctx, repo: &str) -> Result<Vec<String>, 
     Ok(branches)
 }
 
-pub fn push_branch(cwd: &Path, branch: &str, repo: &Repo) -> Result<(), LumenError> {
-    git_ok_repo(repo, &["push", "origin", branch], cwd)?;
-    Ok(())
-}
-
 pub fn push_force_with_lease(cwd: &Path, branch: &str, repo: &Repo) -> Result<(), LumenError> {
     git_ok_repo(repo, &["push", "--force-with-lease", "origin", branch], cwd)?;
     Ok(())
@@ -939,22 +934,20 @@ exit 0"#;
         fs::create_dir_all(&wt).unwrap();
         let cwd = canonical(&wt);
 
-        push_branch(&wt, "lumen/issue-1-fix", &test_repo("owner/name")).unwrap();
         push_force_with_lease(&wt, "lumen/issue-1-fix", &test_repo("owner/name")).unwrap();
         rebase_onto(&wt, "origin/main").unwrap();
         merge_squash_no_commit(&wt, "lumen/issue-1-fix").unwrap();
 
         let calls = fake.calls();
-        assert_eq!(calls.len(), 4);
-        assert_call(&calls[0], &cwd, &["push", "origin", "lumen/issue-1-fix"]);
+        assert_eq!(calls.len(), 3);
         assert_call(
-            &calls[1],
+            &calls[0],
             &cwd,
             &["push", "--force-with-lease", "origin", "lumen/issue-1-fix"],
         );
-        assert_call(&calls[2], &cwd, &["rebase", "origin/main"]);
+        assert_call(&calls[1], &cwd, &["rebase", "origin/main"]);
         assert_call(
-            &calls[3],
+            &calls[2],
             &cwd,
             &["merge", "--squash", "--no-commit", "lumen/issue-1-fix"],
         );

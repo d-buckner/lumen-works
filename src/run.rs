@@ -692,7 +692,7 @@ fn handle_pr_phase(
     let body_path = ctx.run_dir(run.id).join("pr-body.md");
     fs::write(&body_path, &body)
         .map_err(|e| LumenError::Runtime(format!("could not write pr-body.md: {e}")))?;
-    git::push_branch(&worktree, &run.branch, repo)?;
+    git::push_force_with_lease(&worktree, &run.branch, repo)?;
     let title = details.title.trim().to_string();
 
     let pr_number = if let Some(number) = run.pr_number {
@@ -957,7 +957,7 @@ fn handle_review_phase(
                 return Ok(false);
             }
             store.set_run_head_sha(run.id, &new_head)?;
-            git::push_branch(&worktree, &run.branch, repo)?;
+            git::push_force_with_lease(&worktree, &run.branch, repo)?;
             let body_outcome = prepare_pr_body(ctx, store, repo, &run, &details, log, &worktree)?;
             let body = match body_outcome {
                 pr_body::BodyCheckOutcome::Accepted(body) => body,
@@ -1077,7 +1077,7 @@ fn finish_gate_fix(
     }
     let new_head = git::head_sha(&worktree)?;
     store.set_run_head_sha(run.id, &new_head)?;
-    git::push_branch(&worktree, &run.branch, repo)?;
+    git::push_force_with_lease(&worktree, &run.branch, repo)?;
     let mut fresh_run = run.clone();
     fresh_run.head_sha = Some(new_head.clone());
     let body_outcome = prepare_pr_body(ctx, store, repo, &fresh_run, &details, log, &worktree)?;
