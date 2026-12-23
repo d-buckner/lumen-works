@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Lumen scheduler every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+Persistent=true
+Unit=lumen.service
+
+[Install]
+WantedBy=timers.target
