@@ -823,14 +823,7 @@ mod tests {
         assert_eq!(default_branch("owner/name").unwrap(), "trunk");
         assert_eq!(
             fake.only_call(),
-            vec![
-                "repo",
-                "view",
-                "--json",
-                "defaultBranchRef",
-                "--repo",
-                "owner/name"
-            ]
+            vec!["repo", "view", "owner/name", "--json", "defaultBranchRef"]
         );
     }
 
