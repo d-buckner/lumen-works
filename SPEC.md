@@ -176,7 +176,8 @@ live agent session to watch it or steer it in a new direction.
 
 ### 5.1 Labels
 
-Use five labels by default. Names are configurable per repository.
+Use five labels by default. Only the `ready` label name is configurable per
+repository.
 
 | Label | Meaning |
 |---|---|
