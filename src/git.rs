@@ -33,7 +33,9 @@ pub fn git(args: &[&str], cwd: &Path) -> Result<CommandOutput, LumenError> {
         .args(args)
         .current_dir(cwd)
         .output()
-        .map_err(|e| LumenError::Runtime(format!("could not run git in '{}': {e}", cwd.display())))?;
+        .map_err(|e| {
+            LumenError::Runtime(format!("could not run git in '{}': {e}", cwd.display()))
+        })?;
     let out = CommandOutput {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -75,16 +77,19 @@ fn command_failed(args: &[&str], out: CommandOutput) -> LumenError {
 }
 
 fn path_arg(path: &Path) -> Result<String, LumenError> {
-    path.to_str().map(str::to_owned).ok_or_else(|| {
-        LumenError::Runtime(format!("path '{}' is not valid UTF-8", path.display()))
-    })
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| LumenError::Runtime(format!("path '{}' is not valid UTF-8", path.display())))
 }
 
 fn ensure_parent(path: &Path) -> Result<(), LumenError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
-                LumenError::Runtime(format!("could not create directory '{}': {e}", parent.display()))
+                LumenError::Runtime(format!(
+                    "could not create directory '{}': {e}",
+                    parent.display()
+                ))
             })?;
         }
     }
@@ -173,7 +178,10 @@ pub fn worktree_add(
     ensure_parent(path)?;
     let path_arg = path_arg(path)?;
     let base_ref = format!("origin/{base_branch}");
-    git_ok(&["worktree", "add", "-b", branch, &path_arg, &base_ref], &clone)?;
+    git_ok(
+        &["worktree", "add", "-b", branch, &path_arg, &base_ref],
+        &clone,
+    )?;
     Ok(())
 }
 
@@ -199,7 +207,10 @@ pub fn worktree_add_detached(
     let clone = ctx.repo_dir(repo)?;
     ensure_parent(path)?;
     let path_arg = path_arg(path)?;
-    git_ok(&["worktree", "add", "--detach", &path_arg, ref_name], &clone)?;
+    git_ok(
+        &["worktree", "add", "--detach", &path_arg, ref_name],
+        &clone,
+    )?;
     Ok(())
 }
 
@@ -227,7 +238,10 @@ pub fn list_worktrees(ctx: &Ctx, repo: &str) -> Result<Vec<Worktree>, LumenError
             if let Some(prev) = current.take() {
                 worktrees.push(prev);
             }
-            current = Some(Worktree { path: PathBuf::from(rest), branch: None });
+            current = Some(Worktree {
+                path: PathBuf::from(rest),
+                branch: None,
+            });
         } else if let Some(rest) = line.strip_prefix("branch ") {
             if let Some(wt) = current.as_mut() {
                 wt.branch = Some(rest.strip_prefix("refs/heads/").unwrap_or(rest).to_string());
@@ -269,7 +283,11 @@ pub fn delete_remote_branch(ctx: &Ctx, repo: &str, branch: &str) -> Result<(), L
     if out.success() {
         return Ok(());
     }
-    if out.stderr.to_ascii_lowercase().contains("remote ref does not exist") {
+    if out
+        .stderr
+        .to_ascii_lowercase()
+        .contains("remote ref does not exist")
+    {
         return Ok(());
     }
     Err(command_failed(&args, out))
@@ -278,7 +296,11 @@ pub fn delete_remote_branch(ctx: &Ctx, repo: &str, branch: &str) -> Result<(), L
 pub fn list_lumen_branches(ctx: &Ctx, repo: &str) -> Result<Vec<String>, LumenError> {
     let clone = ctx.repo_dir(repo)?;
     let out = git_ok(
-        &["for-each-ref", "--format=%(refname:short)", "refs/heads/lumen/"],
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/lumen/",
+        ],
         &clone,
     )?;
     Ok(out
@@ -293,7 +315,11 @@ pub fn list_lumen_branches(ctx: &Ctx, repo: &str) -> Result<Vec<String>, LumenEr
 pub fn list_remote_lumen_branches(ctx: &Ctx, repo: &str) -> Result<Vec<String>, LumenError> {
     let clone = ctx.repo_dir(repo)?;
     let out = git_ok(
-        &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/lumen/"],
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/remotes/origin/lumen/",
+        ],
         &clone,
     )?;
     let mut branches = Vec::new();
@@ -329,8 +355,11 @@ pub fn commit_count(cwd: &Path, base_sha: &str) -> Result<u64, LumenError> {
     let range = format!("{base_sha}..HEAD");
     let out = git_ok(&["rev-list", "--count", &range], cwd)?;
     let text = out.stdout.trim();
-    text.parse::<u64>()
-        .map_err(|_| LumenError::Runtime(format!("could not parse commit count '{text}' from git rev-list")))
+    text.parse::<u64>().map_err(|_| {
+        LumenError::Runtime(format!(
+            "could not parse commit count '{text}' from git rev-list"
+        ))
+    })
 }
 
 pub fn diff_name_status(cwd: &Path, base: &str, head: &str) -> Result<Vec<DiffEntry>, LumenError> {
@@ -342,9 +371,14 @@ pub fn diff_name_status(cwd: &Path, base: &str, head: &str) -> Result<Vec<DiffEn
             continue;
         }
         let (status, path) = line.split_once('\t').ok_or_else(|| {
-            LumenError::Runtime(format!("could not parse git diff --name-status line '{line}'"))
+            LumenError::Runtime(format!(
+                "could not parse git diff --name-status line '{line}'"
+            ))
         })?;
-        entries.push(DiffEntry { status: status.trim().to_string(), path: path.to_string() });
+        entries.push(DiffEntry {
+            status: status.trim().to_string(),
+            path: path.to_string(),
+        });
     }
     Ok(entries)
 }
@@ -380,8 +414,9 @@ fn parse_numstat_count(raw: &str, line: &str) -> Result<u64, LumenError> {
     if raw == "-" {
         return Ok(0);
     }
-    raw.parse::<u64>()
-        .map_err(|_| LumenError::Runtime(format!("could not parse git diff --numstat line '{line}'")))
+    raw.parse::<u64>().map_err(|_| {
+        LumenError::Runtime(format!("could not parse git diff --numstat line '{line}'"))
+    })
 }
 
 pub fn diff_text(cwd: &Path, base: &str, head: &str) -> Result<String, LumenError> {
@@ -510,7 +545,11 @@ mod tests {
             fs::write(&path, script).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
             let path_guard = FakePath::new(dir.path());
-            Self { _dir: dir, log, _path: path_guard }
+            Self {
+                _dir: dir,
+                log,
+                _path: path_guard,
+            }
         }
 
         fn calls(&self) -> Vec<Call> {
@@ -525,7 +564,10 @@ mod tests {
                 } else if let Some(rest) = line.strip_prefix("ARG\t") {
                     args.push(rest.to_string());
                 } else if line == "END" {
-                    calls.push(Call { cwd: cwd.clone(), args: std::mem::take(&mut args) });
+                    calls.push(Call {
+                        cwd: cwd.clone(),
+                        args: std::mem::take(&mut args),
+                    });
                 }
             }
             calls
@@ -556,7 +598,9 @@ mod tests {
     }
 
     fn has_call(calls: &[Call], cwd: &Path, args: &[&str]) -> bool {
-        calls.iter().any(|call| call.cwd == cwd && call.args == expected_args(args))
+        calls
+            .iter()
+            .any(|call| call.cwd == cwd && call.args == expected_args(args))
     }
 
     #[test]
@@ -586,7 +630,11 @@ mod tests {
 
         let calls = fake.calls();
         assert_eq!(calls.len(), 2);
-        assert_call(&calls[1], &canonical(&expected_clone), &["fetch", "--prune", "origin"]);
+        assert_call(
+            &calls[1],
+            &canonical(&expected_clone),
+            &["fetch", "--prune", "origin"],
+        );
     }
 
     #[test]
@@ -601,7 +649,11 @@ mod tests {
 
         let calls = fake.calls();
         assert_eq!(calls.len(), 1);
-        assert_call(&calls[0], &canonical(&clone), &["fetch", "--prune", "origin"]);
+        assert_call(
+            &calls[0],
+            &canonical(&clone),
+            &["fetch", "--prune", "origin"],
+        );
     }
 
     #[test]
@@ -637,7 +689,14 @@ mod tests {
         assert_call(
             &calls[0],
             &clone_cwd,
-            &["worktree", "add", "-b", "lumen/issue-5-fix", &wt_str, "origin/main"],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lumen/issue-5-fix",
+                &wt_str,
+                "origin/main",
+            ],
         );
 
         let existing = ctx.worktree_path(repo, 6, 10).unwrap();
@@ -664,7 +723,11 @@ mod tests {
         remove_worktree(&ctx, repo, &wt).unwrap();
         let calls = fake.calls();
         assert_eq!(calls.len(), 5);
-        assert_call(&calls[3], &clone_cwd, &["worktree", "remove", "--force", &wt_str]);
+        assert_call(
+            &calls[3],
+            &clone_cwd,
+            &["worktree", "remove", "--force", &wt_str],
+        );
         assert_call(&calls[4], &clone_cwd, &["worktree", "prune"]);
     }
 
@@ -696,17 +759,27 @@ exit 0"#;
         assert_eq!(
             worktrees,
             vec![
-                Worktree { path: PathBuf::from("/tmp/owner-repo-1"), branch: Some("main".into()) },
+                Worktree {
+                    path: PathBuf::from("/tmp/owner-repo-1"),
+                    branch: Some("main".into())
+                },
                 Worktree {
                     path: PathBuf::from("/tmp/owner-repo-2"),
                     branch: Some("lumen/issue-1-fix".into()),
                 },
-                Worktree { path: PathBuf::from("/tmp/owner-repo-3"), branch: None },
+                Worktree {
+                    path: PathBuf::from("/tmp/owner-repo-3"),
+                    branch: None
+                },
             ]
         );
         let calls = fake.calls();
         assert_eq!(calls.len(), 1);
-        assert_call(&calls[0], &canonical(&clone), &["worktree", "list", "--porcelain"]);
+        assert_call(
+            &calls[0],
+            &canonical(&clone),
+            &["worktree", "list", "--porcelain"],
+        );
     }
 
     #[test]
@@ -730,16 +803,26 @@ exit 0"#;
 
         assert_eq!(
             list_lumen_branches(&ctx, repo).unwrap(),
-            vec!["lumen/issue-1-keep".to_string(), "lumen/issue-2-stale".to_string()]
+            vec![
+                "lumen/issue-1-keep".to_string(),
+                "lumen/issue-2-stale".to_string()
+            ]
         );
         assert_eq!(
             list_remote_lumen_branches(&ctx, repo).unwrap(),
-            vec!["lumen/issue-1-keep".to_string(), "lumen/issue-3-remote".to_string()]
+            vec![
+                "lumen/issue-1-keep".to_string(),
+                "lumen/issue-3-remote".to_string()
+            ]
         );
         let calls = fake.calls();
         assert_eq!(
             calls[0].args,
-            expected_args(&["for-each-ref", "--format=%(refname:short)", "refs/heads/lumen/"])
+            expected_args(&[
+                "for-each-ref",
+                "--format=%(refname:short)",
+                "refs/heads/lumen/"
+            ])
         );
         assert_eq!(
             calls[1].args,
@@ -780,11 +863,27 @@ exit 0"#;
         delete_remote_branch(&ctx, repo, "lumen/missing").unwrap();
 
         let calls = fake.calls();
-        assert_call(&calls[0], &cwd, &["show-ref", "--verify", "--quiet", "refs/heads/exists"]);
-        assert_call(&calls[1], &cwd, &["show-ref", "--verify", "--quiet", "refs/heads/missing"]);
+        assert_call(
+            &calls[0],
+            &cwd,
+            &["show-ref", "--verify", "--quiet", "refs/heads/exists"],
+        );
+        assert_call(
+            &calls[1],
+            &cwd,
+            &["show-ref", "--verify", "--quiet", "refs/heads/missing"],
+        );
         assert_call(&calls[2], &cwd, &["branch", "-D", "lumen/issue-1-fix"]);
-        assert_call(&calls[3], &cwd, &["push", "origin", "--delete", "lumen/issue-1-fix"]);
-        assert_call(&calls[4], &cwd, &["push", "origin", "--delete", "lumen/missing"]);
+        assert_call(
+            &calls[3],
+            &cwd,
+            &["push", "origin", "--delete", "lumen/issue-1-fix"],
+        );
+        assert_call(
+            &calls[4],
+            &cwd,
+            &["push", "origin", "--delete", "lumen/missing"],
+        );
     }
 
     #[test]
@@ -803,9 +902,17 @@ exit 0"#;
         let calls = fake.calls();
         assert_eq!(calls.len(), 4);
         assert_call(&calls[0], &cwd, &["push", "origin", "lumen/issue-1-fix"]);
-        assert_call(&calls[1], &cwd, &["push", "--force-with-lease", "origin", "lumen/issue-1-fix"]);
+        assert_call(
+            &calls[1],
+            &cwd,
+            &["push", "--force-with-lease", "origin", "lumen/issue-1-fix"],
+        );
         assert_call(&calls[2], &cwd, &["rebase", "origin/main"]);
-        assert_call(&calls[3], &cwd, &["merge", "--squash", "--no-commit", "lumen/issue-1-fix"]);
+        assert_call(
+            &calls[3],
+            &cwd,
+            &["merge", "--squash", "--no-commit", "lumen/issue-1-fix"],
+        );
     }
 
     #[test]
@@ -838,9 +945,21 @@ exit 0"#;
         let calls = fake.calls();
         assert_call(&calls[0], &cwd, &["rev-parse", "origin/main"]);
         assert_call(&calls[1], &cwd, &["rev-parse", "HEAD"]);
-        assert_call(&calls[2], &cwd, &["merge-base", "--is-ancestor", "base", "descendant"]);
-        assert_call(&calls[3], &cwd, &["merge-base", "--is-ancestor", "base", "unrelated"]);
-        assert_call(&calls[4], &cwd, &["merge-base", "--is-ancestor", "base", "broken"]);
+        assert_call(
+            &calls[2],
+            &cwd,
+            &["merge-base", "--is-ancestor", "base", "descendant"],
+        );
+        assert_call(
+            &calls[3],
+            &cwd,
+            &["merge-base", "--is-ancestor", "base", "unrelated"],
+        );
+        assert_call(
+            &calls[4],
+            &cwd,
+            &["merge-base", "--is-ancestor", "base", "broken"],
+        );
     }
 
     #[test]
@@ -908,9 +1027,18 @@ exit 0"#;
         assert_eq!(
             entries,
             vec![
-                DiffEntry { status: "A".into(), path: "src/new.rs".into() },
-                DiffEntry { status: "M".into(), path: "src/lib.rs".into() },
-                DiffEntry { status: "D".into(), path: "old.txt".into() },
+                DiffEntry {
+                    status: "A".into(),
+                    path: "src/new.rs".into()
+                },
+                DiffEntry {
+                    status: "M".into(),
+                    path: "src/lib.rs".into()
+                },
+                DiffEntry {
+                    status: "D".into(),
+                    path: "old.txt".into()
+                },
             ]
         );
 
@@ -918,8 +1046,16 @@ exit 0"#;
         assert_eq!(
             stats,
             vec![
-                DiffNumStat { path: "src/lib.rs".into(), added: 12, deleted: 3 },
-                DiffNumStat { path: "assets/logo.png".into(), added: 0, deleted: 0 },
+                DiffNumStat {
+                    path: "src/lib.rs".into(),
+                    added: 12,
+                    deleted: 3
+                },
+                DiffNumStat {
+                    path: "assets/logo.png".into(),
+                    added: 0,
+                    deleted: 0
+                },
             ]
         );
 
@@ -927,8 +1063,16 @@ exit 0"#;
         assert!(text.contains("+hello"));
 
         let calls = fake.calls();
-        assert_call(&calls[0], &cwd, &["diff", "--name-status", "--no-renames", "base..head"]);
-        assert_call(&calls[1], &cwd, &["diff", "--numstat", "--no-renames", "base..head"]);
+        assert_call(
+            &calls[0],
+            &cwd,
+            &["diff", "--name-status", "--no-renames", "base..head"],
+        );
+        assert_call(
+            &calls[1],
+            &cwd,
+            &["diff", "--numstat", "--no-renames", "base..head"],
+        );
         assert_call(&calls[2], &cwd, &["diff", "--no-renames", "base..head"]);
     }
 
@@ -939,13 +1083,19 @@ exit 0"#;
         assert_eq!(branch_name(7, "!!!"), "lumen/issue-7-task");
         assert_eq!(branch_name(7, "你好 世界"), "lumen/issue-7-task");
         assert_eq!(branch_name(8, "  Trail --- "), "lumen/issue-8-trail");
-        assert_eq!(branch_name(9, "Hello --- World!!!"), "lumen/issue-9-hello-world");
+        assert_eq!(
+            branch_name(9, "Hello --- World!!!"),
+            "lumen/issue-9-hello-world"
+        );
         assert_eq!(branch_name(10, "---Leading"), "lumen/issue-10-leading");
         assert_eq!(
             branch_name(11, "Feature: add foo/bar (v2)!"),
             "lumen/issue-11-feature-add-foo-bar-v2"
         );
-        assert_eq!(branch_name(13, "Fix café bug"), "lumen/issue-13-fix-caf-bug");
+        assert_eq!(
+            branch_name(13, "Fix café bug"),
+            "lumen/issue-13-fix-caf-bug"
+        );
 
         let long_letters = "a".repeat(50);
         let name = branch_name(14, &long_letters);
@@ -975,7 +1125,13 @@ exit 0"#;
 
             let err = rev_parse(&wt, "HEAD").unwrap_err();
             match err {
-                LumenError::CommandFailed { program, args, stdout, stderr, code } => {
+                LumenError::CommandFailed {
+                    program,
+                    args,
+                    stdout,
+                    stderr,
+                    code,
+                } => {
                     assert_eq!(program, "git");
                     assert_eq!(args, vec!["rev-parse".to_string(), "HEAD".to_string()]);
                     assert!(stdout.is_empty());
@@ -1086,15 +1242,23 @@ exit 0"#
         prune_stale(&ctx, repo, &keep_paths, &keep_branches).unwrap();
 
         let calls = fake.calls();
-        assert!(has_call(&calls, &clone_cwd, &["worktree", "list", "--porcelain"]));
+        assert!(has_call(
+            &calls,
+            &clone_cwd,
+            &["worktree", "list", "--porcelain"]
+        ));
         assert!(has_call(
             &calls,
             &clone_cwd,
             &["worktree", "remove", "--force", &stale_path_str]
         ));
         assert!(!calls.iter().any(|call| call.args.contains(&keep_path_str)));
-        assert!(!calls.iter().any(|call| call.args.contains(&missing_path_str)));
-        assert!(!calls.iter().any(|call| call.args.contains(&outside_path_str)));
+        assert!(!calls
+            .iter()
+            .any(|call| call.args.contains(&missing_path_str)));
+        assert!(!calls
+            .iter()
+            .any(|call| call.args.contains(&outside_path_str)));
 
         let prune_calls = calls
             .iter()
@@ -1115,10 +1279,19 @@ exit 0"#
         assert!(has_call(
             &calls,
             &clone_cwd,
-            &["show-ref", "--verify", "--quiet", "refs/heads/lumen/issue-6-local-gone"]
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/lumen/issue-6-local-gone"
+            ]
         ));
-        assert!(!calls.iter().any(|call| call.args.contains(&"lumen/issue-1-keep".to_string())));
-        assert!(!calls.iter().any(|call| call.args.contains(&"main".to_string())));
+        assert!(!calls
+            .iter()
+            .any(|call| call.args.contains(&"lumen/issue-1-keep".to_string())));
+        assert!(!calls
+            .iter()
+            .any(|call| call.args.contains(&"main".to_string())));
 
         assert!(has_call(
             &calls,
