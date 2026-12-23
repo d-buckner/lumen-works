@@ -23,6 +23,8 @@ use crate::error::LumenError;
 use crate::git;
 use crate::github;
 use crate::merge;
+use crate::pr_body;
+use crate::review::{self, Finding, ReviewRoundTracker, ReviewSummary, Severity, Verdict};
 use crate::session::SessionRelay;
 use crate::store::{Repo, Run, Store};
 
@@ -541,6 +543,751 @@ fn correct_worktree(
     Ok(())
 }
 
+fn run_validation(
+    ctx: &Ctx,
+    repo: &Repo,
+    log: &RunLog,
+    worktree: &Path,
+) -> Result<(CommandResult, String), LumenError> {
+    let result = run_shell(
+        ctx,
+        log,
+        worktree,
+        &repo.validate_command,
+        CHILD_TIMEOUT_SECS,
+        None,
+    )?;
+    let summary = format!("- `{}` -> exit code {}", result.command, result.exit_code);
+    Ok((result, summary))
+}
+
+fn build_pr_input(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    details: &github::IssueDetails,
+    worktree: &Path,
+) -> Result<pr_body::PrBodyInput, LumenError> {
+    let head = git::head_sha(worktree)?;
+    store.set_run_head_sha(run.id, &head)?;
+    let base = run
+        .base_sha
+        .clone()
+        .ok_or_else(|| LumenError::Runtime("run has no base SHA".to_string()))?;
+    let numstat = git::diff_numstat(worktree, &base, &head)?;
+    let added_lines: u64 = numstat.iter().map(|s| s.added).sum();
+    let deleted_lines: u64 = numstat.iter().map(|s| s.deleted).sum();
+    let high_risk = parse_json_vec(&repo.high_risk_paths, "high risk paths")?;
+    let scope_report = merge::classify_diff(
+        ctx,
+        &run.repo,
+        &base,
+        &head,
+        &details.body,
+        &high_risk,
+        repo.max_auto_diff_lines.max(0) as u32,
+    )?;
+    let log = RunLog::open(ctx.log_path(run.id))?;
+    let (validation_result, _) = run_validation(ctx, repo, &log, worktree)?;
+    let plan = fs::read_to_string(ctx.plan_path(run.id)).unwrap_or_default();
+    let template = pr_body::find_pr_template(worktree)?;
+    Ok(pr_body::PrBodyInput {
+        issue: pr_body::IssueInput {
+            number: run.issue,
+            title: details.title.clone(),
+            body: details.body.clone(),
+        },
+        plan,
+        diff_facts: pr_body::DiffFacts {
+            added_lines,
+            deleted_lines,
+        },
+        changed_files: scope_report.changed_files.clone(),
+        scope_report,
+        verification: pr_body::VerificationFacts {
+            commands: vec![validation_result],
+            ci_checks: Vec::new(),
+        },
+        agent_notes: pr_body::AgentNotes {
+            summary: details.title.trim().to_string(),
+            ..Default::default()
+        },
+        template,
+        worktree: worktree.to_path_buf(),
+    })
+}
+
+fn prepare_pr_body(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    details: &github::IssueDetails,
+    log: &RunLog,
+    worktree: &Path,
+) -> Result<pr_body::BodyCheckOutcome, LumenError> {
+    let config = pr_body::BodyCheckConfig {
+        ctx,
+        log,
+        repo: &run.repo,
+        run_id: run.id,
+        agent_command: &repo.agent_command,
+        check_command: repo.pr_body_check.as_deref(),
+    };
+    pr_body::check_and_repair_body(&config, || {
+        build_pr_input(ctx, store, repo, run, details, worktree)
+    })
+}
+
+fn handle_pr_phase(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    log: &RunLog,
+) -> Result<(), LumenError> {
+    log.phase(PHASE_PR);
+    let details = github::issue_details(&run.repo, run.issue)?;
+    let worktree = ctx.worktree_path(&run.repo, run.issue, run.id)?;
+    if !worktree.exists() {
+        return Err(LumenError::Runtime(format!(
+            "worktree '{}' is missing in PR phase",
+            worktree.display()
+        )));
+    }
+    let outcome = prepare_pr_body(ctx, store, repo, run, &details, log, &worktree)?;
+    let body = match outcome {
+        pr_body::BodyCheckOutcome::Accepted(body) => body,
+        pr_body::BodyCheckOutcome::Blocked { reason, question } => {
+            block_flow(ctx, store, log, run, &reason, &question)?;
+            return Ok(());
+        }
+    };
+    let head_before = store.get_run(run.id)?.and_then(|r| r.head_sha);
+    if let Some(h) = &head_before {
+        store.set_run_head_sha(run.id, h)?;
+    }
+    let body_path = ctx.run_dir(run.id).join("pr-body.md");
+    fs::write(&body_path, &body)
+        .map_err(|e| LumenError::Runtime(format!("could not write pr-body.md: {e}")))?;
+    git::push_branch(&worktree, &run.branch)?;
+    let title = details.title.trim().to_string();
+
+    let pr_number = if let Some(number) = run.pr_number {
+        let view = github::view_pr(&run.repo, number)?;
+        if view.state.eq_ignore_ascii_case("MERGED") {
+            log.log("PR is already merged; advancing to merge phase");
+            store.set_run_phase(run.id, PHASE_MERGE)?;
+            return Ok(());
+        }
+        if !view.state.eq_ignore_ascii_case("OPEN") {
+            let question = Question {
+                summary: "The pull request is closed without merge. Should I reopen it or cancel?"
+                    .to_string(),
+                options: vec![
+                    "Reopen the pull request".to_string(),
+                    "Take over manually".to_string(),
+                    "Cancel".to_string(),
+                ],
+                recommended: 0,
+            };
+            block_flow(
+                ctx,
+                store,
+                log,
+                run,
+                &format!("PR #{number} is closed without merge"),
+                &question,
+            )?;
+            return Ok(());
+        }
+        if view.body.trim() != body.trim() {
+            github::edit_pr_body(&run.repo, number, &body_path)?;
+        }
+        number
+    } else if let Some(existing) = github::find_open_pr_for_issue(&run.repo, run.issue)? {
+        if existing.head_branch != run.branch {
+            let question = Question {
+                summary:
+                    "An open pull request for this issue uses another branch. What should I do?"
+                        .to_string(),
+                options: vec!["Take over manually".to_string(), "Cancel".to_string()],
+                recommended: 0,
+            };
+            block_flow(
+                ctx,
+                store,
+                log,
+                run,
+                &format!(
+                    "an open PR #{} exists on branch '{}'",
+                    existing.number, existing.head_branch
+                ),
+                &question,
+            )?;
+            return Ok(());
+        }
+        if existing.body.trim() != body.trim() {
+            github::edit_pr_body(&run.repo, existing.number, &body_path)?;
+        }
+        store.set_run_pr_number(run.id, existing.number)?;
+        existing.number
+    } else {
+        let number = github::create_pr(
+            &run.repo,
+            &repo.base_branch,
+            &run.branch,
+            &title,
+            &body_path,
+        )?;
+        store.set_run_pr_number(run.id, number)?;
+        number
+    };
+    log.log(&format!("pull request #{pr_number} is ready for review"));
+    store.clear_run_session_id(run.id)?;
+    store.set_run_phase(run.id, PHASE_REVIEW)?;
+    Ok(())
+}
+
+fn handle_review_phase(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    mut run: Run,
+    log: &RunLog,
+    tracker: &mut ReviewRoundTracker,
+) -> Result<bool, LumenError> {
+    log.phase(PHASE_REVIEW);
+    let details = github::issue_details(&run.repo, run.issue)?;
+    let worktree = ctx.worktree_path(&run.repo, run.issue, run.id)?;
+    let head = git::head_sha(&worktree)?;
+    store.set_run_head_sha(run.id, &head)?;
+    run.head_sha = Some(head.clone());
+    let base = run
+        .base_sha
+        .clone()
+        .ok_or_else(|| LumenError::Runtime("run has no base SHA".to_string()))?;
+    let plan = fs::read_to_string(ctx.plan_path(run.id)).unwrap_or_default();
+    let diff_text = git::diff_text(&worktree, &base, &head)?;
+    let high_risk = parse_json_vec(&repo.high_risk_paths, "high risk paths")?;
+    let scope = merge::classify_diff(
+        ctx,
+        &run.repo,
+        &base,
+        &head,
+        &details.body,
+        &high_risk,
+        repo.max_auto_diff_lines.max(0) as u32,
+    )?;
+    let (_validation, verification_text) = run_validation(ctx, repo, log, &worktree)?;
+    let prompt =
+        review::build_review_prompt(&details, &plan, &diff_text, &scope, &verification_text);
+    let resume = run.session_id.clone();
+    let config = AgentSessionConfig {
+        run_id: run.id,
+        repo: run.repo.clone(),
+        issue: run.issue,
+        agent_command: repo.agent_command.clone(),
+        workdir: worktree.clone(),
+        resume_session_id: resume,
+    };
+    let turn = match review::run_review_turn(ctx, store, &config, log, &prompt, &verification_text)
+    {
+        Ok(turn) => turn,
+        Err(err) => {
+            let message = err.message();
+            if message == review::INVALID_VERDICT_REASON || message.contains("invalid verdict") {
+                let block = review::invalid_verdict_block();
+                block_flow(
+                    ctx,
+                    store,
+                    log,
+                    &run,
+                    &block.reason,
+                    &block.to_agent_question(),
+                )?;
+                return Ok(false);
+            }
+            return Err(err);
+        }
+    };
+    let _ = &head;
+    let summary = ReviewSummary {
+        run_id: run.id,
+        head_sha: head.clone(),
+        verdict: turn.verdict.clone(),
+        evidence: turn.evidence.clone(),
+    };
+    let pr_number = run
+        .pr_number
+        .ok_or_else(|| LumenError::Runtime("run has no PR number in review".to_string()))?;
+    let _ = pr_number;
+    match turn.verdict.verdict {
+        Verdict::Pass => {
+            review::post_or_update_summary(ctx, &run.repo, pr_number, &summary)?;
+            store.set_run_phase(run.id, PHASE_MERGE)?;
+            Ok(true)
+        }
+        Verdict::HumanQuestion => {
+            review::post_or_update_summary(ctx, &run.repo, pr_number, &summary)?;
+            let question = turn
+                .verdict
+                .question
+                .as_ref()
+                .map(|q| q.to_agent_question())
+                .unwrap_or(Question {
+                    summary: "The reviewer needs a human decision. How should I proceed?"
+                        .to_string(),
+                    options: vec!["Take over manually".to_string(), "Cancel".to_string()],
+                    recommended: 0,
+                });
+            block_flow(
+                ctx,
+                store,
+                log,
+                &run,
+                "reviewer needs a human decision",
+                &question,
+            )?;
+            Ok(false)
+        }
+        Verdict::Findings => {
+            if let Err(block) = tracker.begin_fix_round(&turn.verdict.findings) {
+                let q = block.to_agent_question();
+                block_flow(ctx, store, log, &run, &block.reason, &q)?;
+                return Ok(false);
+            }
+            let fix_config = AgentSessionConfig {
+                run_id: run.id,
+                repo: run.repo.clone(),
+                issue: run.issue,
+                agent_command: repo.agent_command.clone(),
+                workdir: worktree.clone(),
+                resume_session_id: None,
+            };
+            let result = review::fix_round(
+                ctx,
+                store,
+                &fix_config,
+                log,
+                &ctx.plan_path(run.id),
+                &turn.verdict.findings,
+                &scope,
+            )?;
+            match result {
+                AgentResult::Blocked { reason, question } => {
+                    block_flow(ctx, store, log, &run, &reason, &question)?;
+                    return Ok(false);
+                }
+                AgentResult::NeedsSplit {
+                    reason,
+                    proposed_split,
+                } => {
+                    let question = Question {
+                        summary: format!(
+                            "The fix session proposed this split: {proposed_split}. Should I split the task?"
+                        ),
+                        options: vec![
+                            "Split as proposed".to_string(),
+                            "Keep as one issue".to_string(),
+                            "Cancel".to_string(),
+                        ],
+                        recommended: 0,
+                    };
+                    block_flow(
+                        ctx,
+                        store,
+                        log,
+                        &run,
+                        &format!("needs split: {reason}"),
+                        &question,
+                    )?;
+                    return Ok(false);
+                }
+                AgentResult::Done { .. } => {}
+            }
+            if !git::clean_status(&worktree)? {
+                let _ = git::git(&["add", "-A"], &worktree)?;
+                let message = format!("Issue #{}: apply review fixes", run.issue);
+                let _ = git::git(&["commit", "-m", &message], &worktree)?;
+            }
+            let new_head = git::head_sha(&worktree)?;
+            if new_head == head {
+                let question = Question {
+                    summary:
+                        "The fix session produced no new commits. Should I retry the review fix?"
+                            .to_string(),
+                    options: vec![
+                        "Retry".to_string(),
+                        "Take over manually".to_string(),
+                        "Cancel".to_string(),
+                    ],
+                    recommended: 0,
+                };
+                block_flow(
+                    ctx,
+                    store,
+                    log,
+                    &run,
+                    "the fix session produced no new commits",
+                    &question,
+                )?;
+                return Ok(false);
+            }
+            store.set_run_head_sha(run.id, &new_head)?;
+            git::push_branch(&worktree, &run.branch)?;
+            let body_outcome = prepare_pr_body(ctx, store, repo, &run, &details, log, &worktree)?;
+            let body = match body_outcome {
+                pr_body::BodyCheckOutcome::Accepted(body) => body,
+                pr_body::BodyCheckOutcome::Blocked { reason, question } => {
+                    block_flow(ctx, store, log, &run, &reason, &question)?;
+                    return Ok(false);
+                }
+            };
+            let body_path = ctx.run_dir(run.id).join("pr-body.md");
+            fs::write(&body_path, &body)
+                .map_err(|e| LumenError::Runtime(format!("could not write pr-body.md: {e}")))?;
+            github::edit_pr_body(&run.repo, pr_number, &body_path)?;
+            store.clear_run_session_id(run.id)?;
+            store.set_run_phase(run.id, PHASE_REVIEW)?;
+            Ok(true)
+        }
+    }
+}
+
+enum MergeStep {
+    Done,
+    ReviewAgain,
+}
+
+fn synthetic_finding(note: String, fix: String) -> Finding {
+    Finding {
+        severity: Severity::Major,
+        path: ".".to_string(),
+        line: 0,
+        note,
+        fix,
+    }
+}
+
+fn finish_gate_fix(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    log: &RunLog,
+    findings: Vec<Finding>,
+) -> Result<MergeStep, LumenError> {
+    let worktree = ctx.worktree_path(&run.repo, run.issue, run.id)?;
+    let details = github::issue_details(&run.repo, run.issue)?;
+    let base = run
+        .base_sha
+        .clone()
+        .ok_or_else(|| LumenError::Runtime("run has no base SHA".to_string()))?;
+    let head = run
+        .head_sha
+        .clone()
+        .ok_or_else(|| LumenError::Runtime("run has no head SHA".to_string()))?;
+    let high_risk = parse_json_vec(&repo.high_risk_paths, "high risk paths")?;
+    let scope = merge::classify_diff(
+        ctx,
+        &run.repo,
+        &base,
+        &head,
+        &details.body,
+        &high_risk,
+        repo.max_auto_diff_lines.max(0) as u32,
+    )?;
+    let fix_config = AgentSessionConfig {
+        run_id: run.id,
+        repo: run.repo.clone(),
+        issue: run.issue,
+        agent_command: repo.agent_command.clone(),
+        workdir: worktree.clone(),
+        resume_session_id: None,
+    };
+    let result = review::fix_round(
+        ctx,
+        store,
+        &fix_config,
+        log,
+        &ctx.plan_path(run.id),
+        &findings,
+        &scope,
+    )?;
+    match result {
+        AgentResult::Blocked { reason, question } => {
+            block_flow(ctx, store, log, run, &reason, &question)?;
+            return Ok(MergeStep::Done);
+        }
+        AgentResult::NeedsSplit {
+            reason,
+            proposed_split,
+        } => {
+            let question = Question {
+                summary: format!(
+                    "The fix session proposed this split: {proposed_split}. Should I split the task?"
+                ),
+                options: vec![
+                    "Split as proposed".to_string(),
+                    "Keep as one issue".to_string(),
+                    "Cancel".to_string(),
+                ],
+                recommended: 0,
+            };
+            block_flow(
+                ctx,
+                store,
+                log,
+                run,
+                &format!("needs split: {reason}"),
+                &question,
+            )?;
+            return Ok(MergeStep::Done);
+        }
+        AgentResult::Done { .. } => {}
+    }
+    if !git::clean_status(&worktree)? {
+        let _ = git::git(&["add", "-A"], &worktree)?;
+        let message = format!("Issue #{}: apply review fixes", run.issue);
+        let _ = git::git(&["commit", "-m", &message], &worktree)?;
+    }
+    let new_head = git::head_sha(&worktree)?;
+    store.set_run_head_sha(run.id, &new_head)?;
+    git::push_branch(&worktree, &run.branch)?;
+    let mut fresh_run = run.clone();
+    fresh_run.head_sha = Some(new_head.clone());
+    let body_outcome = prepare_pr_body(ctx, store, repo, &fresh_run, &details, log, &worktree)?;
+    let body = match body_outcome {
+        pr_body::BodyCheckOutcome::Accepted(body) => body,
+        pr_body::BodyCheckOutcome::Blocked { reason, question } => {
+            block_flow(ctx, store, log, &fresh_run, &reason, &question)?;
+            return Ok(MergeStep::Done);
+        }
+    };
+    let body_path = ctx.run_dir(run.id).join("pr-body.md");
+    fs::write(&body_path, &body)
+        .map_err(|e| LumenError::Runtime(format!("could not write pr-body.md: {e}")))?;
+    if let Some(pr_number) = run.pr_number {
+        github::edit_pr_body(&run.repo, pr_number, &body_path)?;
+    }
+    store.clear_run_session_id(run.id)?;
+    store.set_run_phase(run.id, PHASE_REVIEW)?;
+    Ok(MergeStep::ReviewAgain)
+}
+
+fn handle_merge_phase(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    log: &RunLog,
+    tracker: &mut ReviewRoundTracker,
+    failures: &mut merge::FailureTracker,
+) -> Result<MergeStep, LumenError> {
+    log.phase(PHASE_MERGE);
+    let _lock = merge::MergeLock::acquire(ctx, &run.repo, log)?;
+    if merge::check_queue_pause(ctx, log, store, run.id)? {
+        return Ok(MergeStep::Done);
+    }
+    let pr_number = run
+        .pr_number
+        .ok_or_else(|| LumenError::Runtime("run has no PR number in merge phase".to_string()))?;
+    let pr = match merge::check_merge_gate(&run.repo, run, log)? {
+        merge::GateDecision::Ready { pr } => pr,
+        merge::GateDecision::AlreadyMerged { pr } => {
+            let merge_commit = pr.merge_commit.clone().ok_or_else(|| {
+                LumenError::Runtime(format!(
+                    "PR #{} is merged but has no merge commit SHA",
+                    pr.number
+                ))
+            })?;
+            merge::closeout(ctx, log, store, run.id, &pr.url, &merge_commit, None)?;
+            return Ok(MergeStep::Done);
+        }
+        merge::GateDecision::Blocked { reason, question } => {
+            block_flow(ctx, store, log, run, &reason, &question)?;
+            return Ok(MergeStep::Done);
+        }
+        merge::GateDecision::ReviewRequired { .. } => {
+            store.clear_run_session_id(run.id)?;
+            store.set_run_phase(run.id, PHASE_REVIEW)?;
+            return Ok(MergeStep::ReviewAgain);
+        }
+    };
+    let worktree = ctx.worktree_path(&run.repo, run.issue, run.id)?;
+    match merge::update_branch_from_base(ctx, log, store, run, repo, &worktree, &run.branch)? {
+        merge::BranchUpdateOutcome::UpToDate => {}
+        merge::BranchUpdateOutcome::Rebased { .. } => {
+            let details = github::issue_details(&run.repo, run.issue)?;
+            let mut fresh = run.clone();
+            fresh.head_sha = store.get_run(run.id)?.and_then(|r| r.head_sha);
+            let body_outcome = prepare_pr_body(ctx, store, repo, &fresh, &details, log, &worktree)?;
+            let body = match body_outcome {
+                pr_body::BodyCheckOutcome::Accepted(body) => body,
+                pr_body::BodyCheckOutcome::Blocked { reason, question } => {
+                    block_flow(ctx, store, log, &fresh, &reason, &question)?;
+                    return Ok(MergeStep::Done);
+                }
+            };
+            let body_path = ctx.run_dir(run.id).join("pr-body.md");
+            fs::write(&body_path, &body)
+                .map_err(|e| LumenError::Runtime(format!("could not write pr-body.md: {e}")))?;
+            github::edit_pr_body(&run.repo, pr_number, &body_path)?;
+            store.clear_run_session_id(run.id)?;
+            store.set_run_phase(run.id, PHASE_REVIEW)?;
+            return Ok(MergeStep::ReviewAgain);
+        }
+        merge::BranchUpdateOutcome::Conflict { output } => {
+            let finding = synthetic_finding(
+                format!("Rebase conflict while updating the branch:\n{output}"),
+                "Resolve the conflicts and keep the task changes".to_string(),
+            );
+            if let Err(block) = tracker.begin_fix_round(&[finding.clone()]) {
+                let q = block.to_agent_question();
+                block_flow(ctx, store, log, run, &block.reason, &q)?;
+                return Ok(MergeStep::Done);
+            }
+            return finish_gate_fix(ctx, store, repo, run, log, vec![finding]);
+        }
+    }
+    let deadline = now_unix() + CHILD_TIMEOUT_SECS as i64;
+    match merge::wait_for_pr_checks(log, &run.repo, pr_number, deadline)? {
+        merge::PrCheckOutcome::Passed => {}
+        merge::PrCheckOutcome::Failed { checks } => {
+            let keys: Vec<String> = checks.iter().map(|c| c.name.clone()).collect();
+            if failures.record(&keys) {
+                let question = Question {
+                    summary: "The same PR check failed twice. Should I continue or take over?"
+                        .to_string(),
+                    options: vec![
+                        "Continue one more round".to_string(),
+                        "Take over manually".to_string(),
+                        "Cancel".to_string(),
+                    ],
+                    recommended: 1,
+                };
+                block_flow(
+                    ctx,
+                    store,
+                    log,
+                    run,
+                    &format!("PR checks failed twice: {}", keys.join(", ")),
+                    &question,
+                )?;
+                return Ok(MergeStep::Done);
+            }
+            let note = format!(
+                "PR checks failed: {}",
+                checks
+                    .iter()
+                    .map(|c| match &c.link {
+                        Some(link) => format!("{} ({link})", c.name),
+                        None => c.name.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let finding = synthetic_finding(note, "Fix the failing PR checks".to_string());
+            if let Err(block) = tracker.begin_fix_round(&[finding.clone()]) {
+                let q = block.to_agent_question();
+                block_flow(ctx, store, log, run, &block.reason, &q)?;
+                return Ok(MergeStep::Done);
+            }
+            return finish_gate_fix(ctx, store, repo, run, log, vec![finding]);
+        }
+        merge::PrCheckOutcome::TimedOut { pending } => {
+            let keys: Vec<String> = pending.iter().map(|c| c.name.clone()).collect();
+            let question = Question {
+                summary:
+                    "PR checks did not finish before the deadline. Should I retry or take over?"
+                        .to_string(),
+                options: vec![
+                    "Retry".to_string(),
+                    "Take over manually".to_string(),
+                    "Cancel".to_string(),
+                ],
+                recommended: 0,
+            };
+            block_flow(
+                ctx,
+                store,
+                log,
+                run,
+                &format!("PR checks timed out: {}", keys.join(", ")),
+                &question,
+            )?;
+            return Ok(MergeStep::Done);
+        }
+    }
+    match merge::run_merged_tree_checks(ctx, log, repo, run.id, &run.branch, CHILD_TIMEOUT_SECS)? {
+        merge::MergedTreeOutcome::Passed => {}
+        merge::MergedTreeOutcome::Failed {
+            command,
+            exit_code,
+            output,
+        } => {
+            if failures.record(&[command.clone()]) {
+                let question = Question {
+                    summary:
+                        "The same merged-tree check failed twice. Should I continue or take over?"
+                            .to_string(),
+                    options: vec![
+                        "Continue one more round".to_string(),
+                        "Take over manually".to_string(),
+                        "Cancel".to_string(),
+                    ],
+                    recommended: 1,
+                };
+                block_flow(
+                    ctx,
+                    store,
+                    log,
+                    run,
+                    &format!("merged-tree check failed twice: {command}"),
+                    &question,
+                )?;
+                return Ok(MergeStep::Done);
+            }
+            let note = format!(
+                "Merged-tree check '{command}' failed with exit code {exit_code}:\n{output}"
+            );
+            let finding = synthetic_finding(note, "Fix the failure on the merged tree".to_string());
+            if let Err(block) = tracker.begin_fix_round(&[finding.clone()]) {
+                let q = block.to_agent_question();
+                block_flow(ctx, store, log, run, &block.reason, &q)?;
+                return Ok(MergeStep::Done);
+            }
+            return finish_gate_fix(ctx, store, repo, run, log, vec![finding]);
+        }
+    }
+    let risk = merge::risk_gate_for_run(ctx, log, store, run.id)?;
+    if risk.blocked {
+        return Ok(MergeStep::Done);
+    }
+    let merge_commit = merge::squash_merge(log, &run.repo, pr_number)?;
+    let watch = merge::post_merge_watch(
+        ctx,
+        log,
+        &run.repo,
+        pr_number,
+        &pr.url,
+        &merge_commit,
+        now_unix() + CHILD_TIMEOUT_SECS as i64,
+    )?;
+    merge::closeout(
+        ctx,
+        log,
+        store,
+        run.id,
+        &pr.url,
+        &merge_commit,
+        watch.follow_up_issue.as_ref(),
+    )?;
+    Ok(MergeStep::Done)
+}
+
 pub fn run_issue(ctx: &Ctx, run_id: i64) -> Result<(), LumenError> {
     let store = Store::open(ctx)?;
     let Some(run) = store.get_run(run_id)? else {
@@ -760,16 +1507,36 @@ fn run_issue_inner(
         }
         store.set_run_phase(run.id, PHASE_PR)?;
         run.phase = PHASE_PR.to_string();
-        return Ok(());
     }
 
-    match run.phase.as_str() {
-        PHASE_PR | PHASE_REVIEW | PHASE_FIX | PHASE_MERGE => Err(LumenError::Runtime(format!(
-            "phase '{}' is not implemented yet",
-            run.phase
-        ))),
-        PHASE_DONE | PHASE_BLOCKED => Ok(()),
-        other => Err(LumenError::Runtime(format!("unknown run phase '{other}'"))),
+    let mut tracker = ReviewRoundTracker::new(log.clone());
+    let mut failures = merge::FailureTracker::new();
+    loop {
+        run = store
+            .get_run(run.id)?
+            .ok_or_else(|| LumenError::NotFound(format!("run {} not found", run.id)))?;
+        match run.phase.as_str() {
+            PHASE_PR => {
+                handle_pr_phase(ctx, store, repo, &run, log)?;
+            }
+            PHASE_REVIEW | PHASE_FIX => {
+                let again = handle_review_phase(ctx, store, repo, run.clone(), log, &mut tracker)?;
+                if !again {
+                    return Ok(());
+                }
+            }
+            PHASE_MERGE => {
+                match handle_merge_phase(ctx, store, repo, &run, log, &mut tracker, &mut failures)?
+                {
+                    MergeStep::Done => return Ok(()),
+                    MergeStep::ReviewAgain => {}
+                }
+            }
+            PHASE_DONE | PHASE_BLOCKED => return Ok(()),
+            other => {
+                return Err(LumenError::Runtime(format!("unknown run phase '{other}'")));
+            }
+        }
     }
 }
 
@@ -879,25 +1646,151 @@ mod tests {
         body
     }
 
-    fn make_gh(dir: &Path, issue_json: &str, comments_json: &str, log: &Path) -> PathBuf {
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1 $2\" in\n  \"issue view\") cat <<'EOF'\n{}\nEOF\n    ;;\n  \"issue edit\") exit 0 ;;\n  \"api \"*)\n    case \"$2\" in\n      *\"per_page=100\"*) cat <<'EOF'\n{}\nEOF\n        ;;\n      *\"/comments\") exit 0 ;;\n      *\"/issues/comments/\"*) exit 0 ;;\n    esac ;;\nesac\nexit 0\n",
-            log.display(),
-            issue_json,
-            comments_json
+    fn make_gh(
+        dir: &Path,
+        issue_json: &str,
+        comments_json: &str,
+        log: &Path,
+        clone: &Path,
+        branch: &str,
+    ) -> PathBuf {
+        let state_dir = dir.join("gh-state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let issue_json_path = state_dir.join("issue.json");
+        fs::write(&issue_json_path, issue_json).unwrap();
+        let states = state_dir.join("comments.json");
+        let initial = serde_json::json!({
+            "1": serde_json::from_str::<serde_json::Value>(comments_json).unwrap(),
+            "5": []
+        });
+        fs::write(&states, initial.to_string()).unwrap();
+        let merged = state_dir.join("merged");
+        let config_path = state_dir.join("config.json");
+        let config = serde_json::json!({
+            "log": log.display().to_string(),
+            "issue_json": issue_json_path.display().to_string(),
+            "comments": states.display().to_string(),
+            "merged": merged.display().to_string(),
+            "clone": clone.display().to_string(),
+            "branch": branch,
+            "next_id": 100
+        });
+        fs::write(&config_path, config.to_string()).unwrap();
+        let py_path = dir.join("gh.py");
+        let py = r#"import json, subprocess, sys, pathlib
+cfg = json.load(open(sys.argv[1]))
+args = sys.argv[2:]
+with open(cfg["log"], "a") as f:
+    f.write(" ".join(args) + "\n")
+def field(name):
+    if name in args:
+        return args[args.index(name) + 1]
+    return ""
+def load_comments():
+    return json.loads(pathlib.Path(cfg["comments"]).read_text())
+def save_comments(data):
+    pathlib.Path(cfg["comments"]).write_text(json.dumps(data))
+if len(args) >= 2 and args[0] == "issue" and args[1] == "view":
+    print(pathlib.Path(cfg["issue_json"]).read_text())
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "issue" and args[1] == "edit":
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "issue" and args[1] == "create":
+    print("https://github.com/o/r/issues/99")
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "pr" and args[1] == "list":
+    print("[]")
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "pr" and args[1] == "create":
+    print("https://github.com/o/r/pull/5")
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "pr" and args[1] == "edit":
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "pr" and args[1] == "checks":
+    print("[]")
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "pr" and args[1] == "merge":
+    pathlib.Path(cfg["merged"]).write_text("1")
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "pr" and args[1] == "view":
+    merged = pathlib.Path(cfg["merged"]).exists()
+    head = subprocess.check_output(["git", "-C", cfg["clone"], "rev-parse", cfg["branch"]], text=True).strip()
+    issue = json.loads(pathlib.Path(cfg["issue_json"]).read_text())
+    obj = {
+        "state": "MERGED" if merged else "OPEN",
+        "number": 5,
+        "url": "https://github.com/o/r/pull/5",
+        "body": "",
+        "headRefName": cfg["branch"],
+        "headRefOid": head,
+        "baseRefName": "main",
+        "title": issue.get("title", ""),
+    }
+    if merged:
+        obj["mergeCommit"] = {"oid": "a" * 40}
+    print(json.dumps(obj))
+    sys.exit(0)
+if args and args[0] == "api":
+    endpoint = args[1]
+    if "check-runs" in endpoint:
+        print(json.dumps({"check_runs": [], "html_url": "https://github.com/o/r/commit/x"}))
+        sys.exit(0)
+    if "/issues/comments/" in endpoint:
+        cid = endpoint.rsplit("/", 1)[1]
+        body = field("--raw-field")
+        if body.startswith("body="):
+            body = body[len("body="):]
+        data = load_comments()
+        for num, items in data.items():
+            for item in items:
+                if str(item.get("id")) == cid:
+                    item["body"] = body
+        save_comments(data)
+        sys.exit(0)
+    if "/issues/" in endpoint and "/comments" in endpoint:
+        num = endpoint.split("/issues/", 1)[1].split("/", 1)[0]
+        if "--method" in args and "POST" in args:
+            raw = field("--raw-field")
+            body = raw[len("body="):] if raw.startswith("body=") else raw
+            data = load_comments()
+            item = {
+                "id": str(cfg["next_id"]),
+                "user": {"login": "lumen"},
+                "body": body,
+                "created_at": "2026-01-01T00:00:00Z",
+            }
+            cfg["next_id"] += 1
+            pathlib.Path(sys.argv[1]).write_text(json.dumps(cfg))
+            data.setdefault(num, []).append(item)
+            save_comments(data)
+            sys.exit(0)
+        data = load_comments()
+        print(json.dumps(data.get(num, [])))
+        sys.exit(0)
+sys.exit(0)
+"#;
+        fs::write(&py_path, py).unwrap();
+        let wrapper = format!(
+            "#!/bin/sh\nexec python3 '{}' '{}' \"$@\"\n",
+            py_path.display(),
+            config_path.display()
         );
         let path = dir.join("gh");
-        fs::write(&path, script).unwrap();
+        fs::write(&path, wrapper).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
 
     fn make_pi(dir: &Path, action: &str, result_json: &str, argv_log: &Path) -> PathBuf {
         let result_literal = serde_json::to_string(result_json).unwrap();
+        let review_literal =
+            serde_json::to_string("{\"verdict\":\"pass\",\"findings\":[],\"question\":null}")
+                .unwrap();
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncount=0\nresult='{}'\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*)\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{\"sessionId\":\"sess-1\",\"sessionFile\":\"/tmp/sess.jsonl\"}}}}\\n' \"$id\" ;;\n    *'\"type\":\"prompt\"'*)\n      count=$((count+1))\n      if [ \"$count\" = \"1\" ]; then\n        {action}\n      fi\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{}}}}\\n' \"$id\"\n      printf '{{\"type\":\"agent_settled\"}}\\n' ;;\n    *'\"type\":\"get_last_assistant_text\"'*)\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{\"text\":%s}}}}\\n' \"$id\" \"$result\" ;;\n  esac\ndone\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nis_review=0\nresult='{}'\nreview='{}'\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*)\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{\"sessionId\":\"sess-1\",\"sessionFile\":\"/tmp/sess.jsonl\"}}}}\\n' \"$id\" ;;\n    *'\"type\":\"prompt\"'*)\n      case \"$line\" in\n        *'independent reviewer'*) is_review=1 ;;\n      esac\n      if printf '%s' \"$line\" | grep -q 'implementer for'; then\n        {action}\n      fi\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{}}}}\\n' \"$id\"\n      printf '{{\"type\":\"agent_settled\"}}\\n' ;;\n    *'\"type\":\"get_last_assistant_text\"'*)\n      if [ \"$is_review\" = \"1\" ]; then result=\"$review\"; fi\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{\"text\":%s}}}}\\n' \"$id\" \"$result\" ;;\n  esac\ndone\n",
             argv_log.display(),
-            result_literal
+            result_literal,
+            review_literal
         );
         let path = dir.join("pi");
         fs::write(&path, script).unwrap();
@@ -965,7 +1858,15 @@ mod tests {
             "comments": [],
         })
         .to_string();
-        make_gh(&gh_dir, &issue_json, comments_json, &gh_log);
+        let branch_for_gh = git::branch_name(1, "Add the feature");
+        make_gh(
+            &gh_dir,
+            &issue_json,
+            comments_json,
+            &gh_log,
+            &clone,
+            &branch_for_gh,
+        );
         let pi_argv_log = tmp.path().join("pi-argv.log");
         let pi_script = make_pi(&gh_dir, pi_action, result_json, &pi_argv_log);
         let path = FakePath::new(&gh_dir);
@@ -1061,7 +1962,7 @@ mod tests {
         );
         run_issue(&fix.ctx, fix.run_id).unwrap();
         let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
-        assert_eq!(run.phase, "pr");
+        assert_eq!(run.phase, "done");
         let plan = fs::read_to_string(fix.ctx.plan_path(fix.run_id)).unwrap();
         for heading in [
             "# Plan: o/r issue #1",
@@ -1129,9 +2030,9 @@ mod tests {
         );
         run_issue(&fix.ctx, fix.run_id).unwrap();
         let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
-        assert_eq!(run.phase, "pr");
+        assert_eq!(run.phase, "done");
         let worktree = fix.ctx.worktree_path("o/r", 1, fix.run_id).unwrap();
-        assert!(git::clean_status(&worktree).unwrap());
+        assert!(!worktree.exists());
     }
 
     #[test]
@@ -1190,8 +2091,7 @@ mod tests {
 
         run_issue(&fix.ctx, fix.run_id).unwrap();
         let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
-        assert_eq!(run.phase, "pr");
-        assert!(worktree.join("src/lib.rs").exists());
+        assert_eq!(run.phase, "done");
         let argv: Vec<String> = fs::read_to_string(&fix.pi_argv_log)
             .unwrap()
             .lines()

@@ -509,6 +509,14 @@ impl Store {
         )
     }
 
+    pub fn clear_run_session_id(&self, run_id: i64) -> Result<(), LumenError> {
+        self.update_run(
+            "UPDATE runs SET session_id = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now_unix(), run_id],
+            run_id,
+        )
+    }
+
     pub fn set_run_base_sha(&self, run_id: i64, base_sha: &str) -> Result<(), LumenError> {
         if base_sha.trim().is_empty() {
             return Err(LumenError::Usage("base SHA must not be empty".to_string()));
