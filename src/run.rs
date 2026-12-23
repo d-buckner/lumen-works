@@ -771,7 +771,7 @@ fn handle_pr_phase(
     ];
     let remove = merge::label_removals_present(&details.labels, &label_candidates);
     let remove_refs: Vec<&str> = remove.iter().map(String::as_str).collect();
-    github::edit_issue_labels(&run.repo, run.issue, &[LABEL_REVIEW], &remove_refs)?;
+    github::edit_issue_labels(repo, run.issue, &[LABEL_REVIEW], &remove_refs)?;
     log.log(&format!("pull request #{pr_number} is ready for review"));
     store.clear_run_session_id(run.id)?;
     store.set_run_phase(run.id, PHASE_REVIEW)?;
@@ -1697,6 +1697,18 @@ if len(args) >= 2 and args[0] == "issue" and args[1] == "view":
     print(pathlib.Path(cfg["issue_json"]).read_text())
     sys.exit(0)
 if len(args) >= 2 and args[0] == "issue" and args[1] == "edit":
+    issue_path = pathlib.Path(cfg["issue_json"])
+    issue = json.loads(issue_path.read_text())
+    labels = issue.get("labels", [])
+    if "--add-label" in args:
+        for name in field("--add-label").split(","):
+            if name and not any(l.get("name", "").lower() == name.lower() for l in labels):
+                labels.append({"name": name})
+    if "--remove-label" in args:
+        removals = {n.lower() for n in field("--remove-label").split(",")}
+        labels = [l for l in labels if l.get("name", "").lower() not in removals]
+    issue["labels"] = labels
+    issue_path.write_text(json.dumps(issue))
     sys.exit(0)
 if len(args) >= 2 and args[0] == "issue" and args[1] == "create":
     print("https://github.com/o/r/issues/99")
