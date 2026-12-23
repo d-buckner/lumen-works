@@ -4,6 +4,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{
     ensure_private_dir, is_active_phase, Ctx, LABEL_BLOCKED, LABEL_WORKING, LEASE_SECS,
     PHASE_BLOCKED, SETTING_GLOBAL_MAX_CONCURRENT, TRANSIENT_RETRIES,
@@ -15,7 +17,7 @@ use crate::store::{Repo, Run, Store};
 
 const LABEL_RETRY_DELAY: Duration = Duration::from_millis(50);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunSummary {
     pub run_id: i64,
     pub repo: String,
@@ -23,7 +25,7 @@ pub struct RunSummary {
     pub branch: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickReport {
     pub claimed: Vec<RunSummary>,
     pub resumed: Vec<RunSummary>,

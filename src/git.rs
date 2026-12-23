@@ -101,6 +101,11 @@ fn repo_url(repo: &str) -> Result<String, LumenError> {
     Ok(format!("https://github.com/{repo}.git"))
 }
 
+pub fn available() -> Result<(), LumenError> {
+    git_ok(&["--version"], Path::new("."))?;
+    Ok(())
+}
+
 pub fn ls_remote(repo: &str) -> Result<(), LumenError> {
     let url = repo_url(repo)?;
     git_ok(&["ls-remote", &url, "HEAD"], Path::new("."))?;
