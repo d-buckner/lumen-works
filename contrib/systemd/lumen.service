@@ -1,0 +1,14 @@
+[Unit]
+Description=Lumen scheduler tick
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/timeout 60 %h/.local/bin/lumen run
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+StandardOutput=journal
+StandardError=journal
+Restart=no
+
+# Edit ExecStart if the lumen binary is installed elsewhere.
+# Add the directory of each configured agent_command to PATH, such as the
+# directory that contains pi.
