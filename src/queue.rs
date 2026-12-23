@@ -178,6 +178,19 @@ fn claim_ready_issues(
             .then_with(|| a.issue.number.cmp(&b.issue.number))
     });
 
+    for candidate in &candidates {
+        if let Err(err) = store.supersede_blocked_runs_without_pr(
+            &candidate.repo.name,
+            candidate.issue.number,
+            now,
+        ) {
+            eprintln!(
+                "could not clear blocked run for {}#{}: {err}",
+                candidate.repo.name, candidate.issue.number
+            );
+        }
+    }
+
     let global_max = store.get_setting(SETTING_GLOBAL_MAX_CONCURRENT)?;
     let mut global_active = store.active_run_count()?;
     let mut repo_active: HashMap<String, i64> = HashMap::new();
@@ -592,6 +605,30 @@ exit 0
     }
 
     #[test]
+    fn ready_issue_with_blocked_run_and_no_pr_is_cleared_when_slots_full() {
+        let fake = FakeQueue::new();
+        let ctx = fake.ctx();
+        let store = Store::open(&ctx).unwrap();
+        add_repo(&store, "owner/a", 1, None);
+        let now = unix_now();
+        let active = store
+            .insert_run("owner/a", 2, "lumen/issue-2-active", now + 300, now)
+            .unwrap();
+        let blocked = store
+            .insert_run("owner/a", 1, "lumen/issue-1-blocked", now - 10, now - 20)
+            .unwrap();
+        store.block_run(blocked, "needs a decision").unwrap();
+        fake.write_issues("owner/a", &[(1, "Queued issue", "2024-01-01T00:00:00Z")]);
+
+        let report = tick(&ctx).unwrap();
+
+        assert!(report.claimed.is_empty());
+        assert_eq!(store.get_run(blocked).unwrap().unwrap().phase, PHASE_DONE);
+        assert!(store.active_run("owner/a", 2).unwrap().is_some());
+        assert_eq!(store.get_run(active).unwrap().unwrap().phase, "claim");
+    }
+
+    #[test]
     fn claims_oldest_ready_issue_across_repositories() {
         let fake = FakeQueue::new();
         let ctx = fake.ctx();
@@ -946,6 +983,7 @@ exit 0
         let blocked = store
             .insert_run("owner/a", 1, "lumen/issue-1-first", now - 10, now - 20)
             .unwrap();
+        store.set_run_pr_number(blocked, 11).unwrap();
         store.block_run(blocked, "needs a decision").unwrap();
         let done = store
             .insert_run("owner/a", 3, "lumen/issue-3-done", now - 10, now - 20)

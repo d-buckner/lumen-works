@@ -504,6 +504,29 @@ impl Store {
         Ok(())
     }
 
+    pub fn supersede_blocked_runs_without_pr(
+        &self,
+        repo: &str,
+        issue: i64,
+        now: i64,
+    ) -> Result<(), LumenError> {
+        parse_repo_name(repo)?;
+        validate_positive(issue, "issue")?;
+        if now < 0 {
+            return Err(LumenError::Usage(
+                "now must be a non-negative unix timestamp".to_string(),
+            ));
+        }
+        self.conn
+            .execute(
+                "UPDATE runs SET phase = 'done', lease_until = 0, updated_at = ?1
+                 WHERE repo = ?2 AND issue = ?3 AND phase = 'blocked' AND pr_number IS NULL",
+                params![now, repo, issue],
+            )
+            .map_err(|e| sqlite_error("supersede queued blocked runs", e))?;
+        Ok(())
+    }
+
     pub fn get_run(&self, run_id: i64) -> Result<Option<Run>, LumenError> {
         let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1");
         self.conn
