@@ -673,7 +673,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
 }
 
 fn worker_exit_code(item: &str) -> Option<i32> {
-    let (_, after_arrow) = item.split_once("->")?;
+    let (_, after_arrow) = item.rsplit_once("->")?;
     let rest = after_arrow.trim_start();
     let rest = rest
         .strip_prefix("exit code")
@@ -1558,6 +1558,7 @@ mod tests {
             "timeout 120 cargo test".to_string(),
             "env PATH=/usr/local/go/bin:$PATH ./scripts/validate --tier pr".to_string(),
             "- `cargo test` -> exit code 127".to_string(),
+            "- `echo test -> ok && cargo test` -> exit code 127".to_string(),
         ];
         let payload = ReviewSummary {
             run_id: 7,
@@ -1629,6 +1630,7 @@ mod tests {
         let pass = parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap();
         let bad = vec![
             "- `cargo test` -> exit code 127".to_string(),
+            "- `echo test -> ok && cargo test` -> exit code 127".to_string(),
             "pwd".to_string(),
             "ls -la".to_string(),
             "cat src/review.rs".to_string(),
