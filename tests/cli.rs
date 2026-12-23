@@ -1516,7 +1516,7 @@ fn interrupted_tick_during_claim_rolls_back_so_next_tick_starts_issue() {
         .unwrap();
     assert!(phase != "done" && phase != "blocked", "{phase}");
     assert!(env.log("gh_success.log").contains(
-        "issue edit 1 --add-label working --remove-label ready,blocked --repo owner/name"
+        "issue edit 1 --add-label working --remove-label ready,blocked,review --repo owner/name"
     ));
 }
 
@@ -1592,7 +1592,7 @@ fn service_restart_keeps_active_run_issue_children_and_claim_state_consistent() 
     );
     for issue in [1, 2] {
         let expected = format!(
-            "issue edit {issue} --add-label working --remove-label ready,blocked --repo owner/name"
+            "issue edit {issue} --add-label working --remove-label ready,blocked,review --repo owner/name"
         );
         assert!(success.lines().any(|line| line == expected), "{success}");
     }
