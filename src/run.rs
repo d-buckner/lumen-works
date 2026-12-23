@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{
     build_continuation_prompt, build_implement_prompt, AgentResult, AgentSession,
-    AgentSessionConfig, Question, RunLog,
+    AgentSessionConfig, EventCallback, Question, RunLog,
 };
 use crate::config::{
     ensure_private_dir, is_active_phase, Ctx, CHILD_TIMEOUT_SECS, COMMENT_MARKER_PREFIX,
@@ -23,6 +23,7 @@ use crate::error::LumenError;
 use crate::git;
 use crate::github;
 use crate::merge;
+use crate::session::SessionRelay;
 use crate::store::{Repo, Run, Store};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,7 +435,19 @@ fn start_agent_session(
     workdir: &Path,
     log: &RunLog,
     agent_pid: &Arc<AtomicU32>,
-) -> Result<AgentSession, LumenError> {
+) -> Result<(AgentSession, Arc<SessionRelay>), LumenError> {
+    let holder: Arc<std::sync::Mutex<Option<Arc<SessionRelay>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let callback_holder = Arc::clone(&holder);
+    let callback: EventCallback = Arc::new(move |line: &str| {
+        if let Some(relay) = callback_holder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            relay.broadcast(line);
+        }
+    });
     let session = AgentSession::spawn(
         ctx,
         &AgentSessionConfig {
@@ -446,13 +459,20 @@ fn start_agent_session(
             resume_session_id: run.session_id.clone(),
         },
         log.clone(),
-        None,
+        Some(callback),
     )?;
+    let relay = Arc::new(SessionRelay::bind(
+        ctx,
+        run.id,
+        session.writer(),
+        log.clone(),
+    )?);
+    *holder.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&relay));
     store.set_run_session_id(run.id, session.session_id())?;
     if let Some(pid) = session.pid() {
         agent_pid.store(pid, Ordering::SeqCst);
     }
-    Ok(session)
+    Ok((session, relay))
 }
 
 fn correct_worktree(
@@ -611,7 +631,8 @@ fn run_issue_inner(
         let agent_pid = Arc::new(AtomicU32::new(0));
         let monitor =
             LeaseMonitor::start(ctx.clone(), run.id, log.clone(), Arc::clone(&agent_pid))?;
-        let session = start_agent_session(ctx, store, repo, &run, &workdir, log, &agent_pid)?;
+        let (session, relay) =
+            start_agent_session(ctx, store, repo, &run, &workdir, log, &agent_pid)?;
         let prompt = if run.session_id.is_some() {
             build_continuation_prompt(&run.repo, run.issue, ctx.plan_path(run.id), &workdir)
         } else {
@@ -625,15 +646,18 @@ fn run_issue_inner(
             Err(err) => {
                 if interrupted {
                     let _ = session.shutdown();
+                    relay.close();
                     return Ok(());
                 }
                 let _ = session.shutdown();
+                relay.close();
                 return Err(err);
             }
         };
         match result {
             AgentResult::Blocked { reason, question } => {
                 let _ = session.shutdown();
+                relay.close();
                 block_flow(ctx, store, log, &run, &reason, &question)?;
                 return Ok(());
             }
@@ -642,6 +666,7 @@ fn run_issue_inner(
                 proposed_split,
             } => {
                 let _ = session.shutdown();
+                relay.close();
                 let block_reason = format!("needs split: {reason}");
                 let question = Question {
                     summary: format!(
@@ -670,6 +695,7 @@ fn run_issue_inner(
             &details.title,
         );
         let _ = session.shutdown();
+        relay.close();
         if let Err(err) = corrected {
             if matches!(err, LumenError::Blocked(_)) {
                 return Ok(());
@@ -1057,6 +1083,8 @@ mod tests {
         assert!(run.base_sha.is_some());
         let log = fs::read_to_string(fix.ctx.log_path(fix.run_id)).unwrap();
         assert!(log.contains("phase=implement"));
+        let argv = fs::read_to_string(&fix.pi_argv_log).unwrap();
+        assert!(!argv.lines().any(|line| line == "--session"));
     }
 
     #[test]
@@ -1130,5 +1158,49 @@ mod tests {
         let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
         assert_eq!(run.phase, "implement");
         assert!(run.lease_until <= now_unix());
+    }
+
+    #[test]
+    fn resumed_run_reuses_worktree_and_passes_session_when_file_exists() {
+        let fix = setup(
+            &valid_body(true),
+            "[]",
+            ":",
+            "{\"status\":\"done\",\"summary\":\"done\"}",
+            true,
+        );
+        let clone = fix.ctx.repo_dir("o/r").unwrap();
+        run_git(&clone, &["fetch", "-q", "origin"]);
+        let branch = git::branch_name(1, "Add the feature");
+        let worktree = fix.ctx.worktree_path("o/r", 1, fix.run_id).unwrap();
+        let base = git::rev_parse(&clone, "origin/main").unwrap();
+        git::worktree_add(&fix.ctx, "o/r", &branch, &worktree, "main").unwrap();
+        fs::create_dir_all(worktree.join("src")).unwrap();
+        fs::write(worktree.join("src/lib.rs"), "fn x() {}\n").unwrap();
+        run_git(&worktree, &["add", "-A"]);
+        run_git(&worktree, &["commit", "-q", "-m", "Existing work"]);
+        fix.store.set_run_base_sha(fix.run_id, &base).unwrap();
+        fix.store
+            .set_run_phase(fix.run_id, PHASE_IMPLEMENT)
+            .unwrap();
+        fix.store.set_run_session_id(fix.run_id, "sess-1").unwrap();
+        let session_file = fix.ctx.session_dir(fix.run_id).join("nested/sess.jsonl");
+        fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+        fs::write(&session_file, "{\"id\":\"sess-1\"}\n{}\n").unwrap();
+
+        run_issue(&fix.ctx, fix.run_id).unwrap();
+        let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
+        assert_eq!(run.phase, "pr");
+        assert!(worktree.join("src/lib.rs").exists());
+        let argv: Vec<String> = fs::read_to_string(&fix.pi_argv_log)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        let pos = argv
+            .iter()
+            .position(|a| a == "--session")
+            .expect("--session");
+        assert_eq!(argv[pos + 1], session_file.display().to_string());
     }
 }
