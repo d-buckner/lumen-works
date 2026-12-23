@@ -90,11 +90,13 @@ pub fn run_shell(
         .map_err(|e| LumenError::Runtime(format!("could not run command '{command}': {e}")))?;
     if let Some(input) = stdin {
         if let Some(mut handle) = child.stdin.take() {
-            handle.write_all(input.as_bytes()).map_err(|e| {
-                LumenError::Runtime(format!(
-                    "could not write stdin for command '{command}': {e}"
-                ))
-            })?;
+            if let Err(e) = handle.write_all(input.as_bytes()) {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(LumenError::Runtime(format!(
+                        "could not write stdin for command '{command}': {e}"
+                    )));
+                }
+            }
         }
     }
     let output = child
@@ -669,6 +671,35 @@ fn prepare_pr_body(
     })
 }
 
+fn prepare_pr_body_for_run(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    details: &github::IssueDetails,
+    log: &RunLog,
+    worktree: &Path,
+) -> Result<Option<pr_body::BodyCheckOutcome>, LumenError> {
+    match prepare_pr_body(ctx, store, repo, run, details, log, worktree) {
+        Ok(outcome) => Ok(Some(outcome)),
+        Err(LumenError::Blocked(reason)) => {
+            let question = Question {
+                summary: format!(
+                    "{reason}. Should I update the issue contract to authorize this change?"
+                ),
+                options: vec![
+                    "Update the issue contract".to_string(),
+                    "Cancel".to_string(),
+                ],
+                recommended: 0,
+            };
+            block_flow(ctx, store, log, run, &reason, &question)?;
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn handle_pr_phase(
     ctx: &Ctx,
     store: &Store,
@@ -685,7 +716,10 @@ fn handle_pr_phase(
             worktree.display()
         )));
     }
-    let outcome = prepare_pr_body(ctx, store, repo, run, &details, log, &worktree)?;
+    let Some(outcome) = prepare_pr_body_for_run(ctx, store, repo, run, &details, log, &worktree)?
+    else {
+        return Ok(());
+    };
     let body = match outcome {
         pr_body::BodyCheckOutcome::Accepted(body) => body,
         pr_body::BodyCheckOutcome::Blocked { reason, question } => {
@@ -977,7 +1011,11 @@ fn handle_review_phase(
             }
             store.set_run_head_sha(run.id, &new_head)?;
             git::push_force_with_lease(&worktree, &run.branch, repo)?;
-            let body_outcome = prepare_pr_body(ctx, store, repo, &run, &details, log, &worktree)?;
+            let Some(body_outcome) =
+                prepare_pr_body_for_run(ctx, store, repo, &run, &details, log, &worktree)?
+            else {
+                return Ok(false);
+            };
             let body = match body_outcome {
                 pr_body::BodyCheckOutcome::Accepted(body) => body,
                 pr_body::BodyCheckOutcome::Blocked { reason, question } => {
@@ -1099,7 +1137,11 @@ fn finish_gate_fix(
     git::push_force_with_lease(&worktree, &run.branch, repo)?;
     let mut fresh_run = run.clone();
     fresh_run.head_sha = Some(new_head.clone());
-    let body_outcome = prepare_pr_body(ctx, store, repo, &fresh_run, &details, log, &worktree)?;
+    let Some(body_outcome) =
+        prepare_pr_body_for_run(ctx, store, repo, &fresh_run, &details, log, &worktree)?
+    else {
+        return Ok(MergeStep::Done);
+    };
     let body = match body_outcome {
         pr_body::BodyCheckOutcome::Accepted(body) => body,
         pr_body::BodyCheckOutcome::Blocked { reason, question } => {
@@ -1164,7 +1206,11 @@ fn handle_merge_phase(
             let details = github::issue_details(repo, run.issue)?;
             let mut fresh = run.clone();
             fresh.head_sha = store.get_run(run.id)?.and_then(|r| r.head_sha);
-            let body_outcome = prepare_pr_body(ctx, store, repo, &fresh, &details, log, &worktree)?;
+            let Some(body_outcome) =
+                prepare_pr_body_for_run(ctx, store, repo, &fresh, &details, log, &worktree)?
+            else {
+                return Ok(MergeStep::Done);
+            };
             let body = match body_outcome {
                 pr_body::BodyCheckOutcome::Accepted(body) => body,
                 pr_body::BodyCheckOutcome::Blocked { reason, question } => {
