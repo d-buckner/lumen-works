@@ -4,6 +4,7 @@ use std::process::Command;
 
 use crate::config::{parse_repo_name, Ctx};
 use crate::error::{CommandOutput, LumenError};
+use crate::store::Repo;
 
 const GIT_PROGRAM: &str = "git";
 
@@ -29,13 +30,22 @@ pub struct DiffNumStat {
 /// Runs git with separate argv entries and returns the raw output.
 /// Non-zero exits are logged to stderr; callers use `git_ok` when success is required.
 pub fn git(args: &[&str], cwd: &Path) -> Result<CommandOutput, LumenError> {
-    let output = Command::new(GIT_PROGRAM)
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| {
-            LumenError::Runtime(format!("could not run git in '{}': {e}", cwd.display()))
-        })?;
+    run_git(args, cwd, None)
+}
+
+fn git_with_repo(args: &[&str], cwd: &Path, repo: &Repo) -> Result<CommandOutput, LumenError> {
+    run_git(args, cwd, Some(repo))
+}
+
+fn run_git(args: &[&str], cwd: &Path, repo: Option<&Repo>) -> Result<CommandOutput, LumenError> {
+    let mut command = Command::new(GIT_PROGRAM);
+    command.args(args).current_dir(cwd);
+    if let Some(repo) = repo {
+        repo.apply_auth(&mut command);
+    }
+    let output = command.output().map_err(|e| {
+        LumenError::Runtime(format!("could not run git in '{}': {e}", cwd.display()))
+    })?;
     let out = CommandOutput {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -59,6 +69,15 @@ pub fn git(args: &[&str], cwd: &Path) -> Result<CommandOutput, LumenError> {
 
 fn git_ok(args: &[&str], cwd: &Path) -> Result<CommandOutput, LumenError> {
     let out = git(args, cwd)?;
+    if out.success() {
+        Ok(out)
+    } else {
+        Err(command_failed(args, out))
+    }
+}
+
+fn git_ok_repo(repo: &Repo, args: &[&str], cwd: &Path) -> Result<CommandOutput, LumenError> {
+    let out = git_with_repo(args, cwd, repo)?;
     if out.success() {
         Ok(out)
     } else {
@@ -106,29 +125,29 @@ pub fn available() -> Result<(), LumenError> {
     Ok(())
 }
 
-pub fn ls_remote(repo: &str) -> Result<(), LumenError> {
-    let url = repo_url(repo)?;
-    git_ok(&["ls-remote", &url, "HEAD"], Path::new("."))?;
+pub fn ls_remote(repo: &Repo) -> Result<(), LumenError> {
+    let url = repo_url(&repo.name)?;
+    git_ok_repo(repo, &["ls-remote", &url, "HEAD"], Path::new("."))?;
     Ok(())
 }
 
-pub fn ensure_clone(ctx: &Ctx, repo: &str) -> Result<PathBuf, LumenError> {
-    let clone = ctx.repo_dir(repo)?;
+pub fn ensure_clone(ctx: &Ctx, repo: &Repo) -> Result<PathBuf, LumenError> {
+    let clone = ctx.repo_dir(&repo.name)?;
     if clone.exists() {
         fetch_origin(ctx, repo)?;
         return Ok(clone);
     }
     ctx.ensure_state_dir()?;
     ensure_parent(&clone)?;
-    let url = repo_url(repo)?;
+    let url = repo_url(&repo.name)?;
     let clone_arg = path_arg(&clone)?;
-    git_ok(&["clone", &url, &clone_arg], &ctx.state_dir)?;
+    git_ok_repo(repo, &["clone", &url, &clone_arg], &ctx.state_dir)?;
     Ok(clone)
 }
 
-pub fn fetch_origin(ctx: &Ctx, repo: &str) -> Result<(), LumenError> {
-    let clone = ctx.repo_dir(repo)?;
-    git_ok(&["fetch", "--prune", "origin"], &clone)?;
+pub fn fetch_origin(ctx: &Ctx, repo: &Repo) -> Result<(), LumenError> {
+    let clone = ctx.repo_dir(&repo.name)?;
+    git_ok_repo(repo, &["fetch", "--prune", "origin"], &clone)?;
     Ok(())
 }
 
@@ -281,10 +300,10 @@ pub fn delete_local_branch(ctx: &Ctx, repo: &str, branch: &str) -> Result<(), Lu
     Ok(())
 }
 
-pub fn delete_remote_branch(ctx: &Ctx, repo: &str, branch: &str) -> Result<(), LumenError> {
-    let clone = ctx.repo_dir(repo)?;
+pub fn delete_remote_branch(ctx: &Ctx, repo: &Repo, branch: &str) -> Result<(), LumenError> {
+    let clone = ctx.repo_dir(&repo.name)?;
     let args = ["push", "origin", "--delete", branch];
-    let out = git(&args, &clone)?;
+    let out = git_with_repo(&args, &clone, repo)?;
     if out.success() {
         return Ok(());
     }
@@ -341,13 +360,13 @@ pub fn list_remote_lumen_branches(ctx: &Ctx, repo: &str) -> Result<Vec<String>, 
     Ok(branches)
 }
 
-pub fn push_branch(cwd: &Path, branch: &str) -> Result<(), LumenError> {
-    git_ok(&["push", "origin", branch], cwd)?;
+pub fn push_branch(cwd: &Path, branch: &str, repo: &Repo) -> Result<(), LumenError> {
+    git_ok_repo(repo, &["push", "origin", branch], cwd)?;
     Ok(())
 }
 
-pub fn push_force_with_lease(cwd: &Path, branch: &str) -> Result<(), LumenError> {
-    git_ok(&["push", "--force-with-lease", "origin", branch], cwd)?;
+pub fn push_force_with_lease(cwd: &Path, branch: &str, repo: &Repo) -> Result<(), LumenError> {
+    git_ok_repo(repo, &["push", "--force-with-lease", "origin", branch], cwd)?;
     Ok(())
 }
 
@@ -442,23 +461,23 @@ pub fn merge_squash_no_commit(cwd: &Path, branch: &str) -> Result<(), LumenError
 
 pub fn prune_stale(
     ctx: &Ctx,
-    repo: &str,
+    repo: &Repo,
     keep_worktree_paths: &[PathBuf],
     keep_branches: &[String],
 ) -> Result<(), LumenError> {
-    let clone = ctx.repo_dir(repo)?;
+    let clone = ctx.repo_dir(&repo.name)?;
     if !clone.exists() {
         return Ok(());
     }
     let worktrees_root = ctx.worktrees_dir();
-    for wt in list_worktrees(ctx, repo)? {
+    for wt in list_worktrees(ctx, &repo.name)? {
         if !wt.path.starts_with(&worktrees_root) {
             continue;
         }
         if keep_worktree_paths.iter().any(|path| path == &wt.path) {
             continue;
         }
-        match remove_worktree(ctx, repo, &wt.path) {
+        match remove_worktree(ctx, &repo.name, &wt.path) {
             Ok(()) => eprintln!("removed worktree {}", wt.path.display()),
             Err(e) if !wt.path.exists() => {
                 eprintln!("worktree {} is already gone: {e}", wt.path.display());
@@ -466,19 +485,19 @@ pub fn prune_stale(
             Err(e) => return Err(e),
         }
     }
-    for branch in list_lumen_branches(ctx, repo)? {
+    for branch in list_lumen_branches(ctx, &repo.name)? {
         if keep_branches.iter().any(|kept| kept == &branch) {
             continue;
         }
-        match delete_local_branch(ctx, repo, &branch) {
+        match delete_local_branch(ctx, &repo.name, &branch) {
             Ok(()) => eprintln!("removed local branch {branch}"),
-            Err(e) if !branch_exists(ctx, repo, &branch).unwrap_or(true) => {
+            Err(e) if !branch_exists(ctx, &repo.name, &branch).unwrap_or(true) => {
                 eprintln!("local branch {branch} is already gone: {e}");
             }
             Err(e) => return Err(e),
         }
     }
-    for branch in list_remote_lumen_branches(ctx, repo)? {
+    for branch in list_remote_lumen_branches(ctx, &repo.name)? {
         if keep_branches.iter().any(|kept| kept == &branch) {
             continue;
         }
@@ -491,7 +510,7 @@ pub fn prune_stale(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::PATH_LOCK;
+    use crate::test_support::{test_repo, PATH_LOCK};
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::MutexGuard;
@@ -608,6 +627,26 @@ mod tests {
     }
 
     #[test]
+    fn remote_git_commands_apply_repo_gh_config_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env_file = tmp.path().join("gh_config_dir.txt");
+        let fake = FakeGit::new(&format!(
+            "printf '%s' \"$GH_CONFIG_DIR\" > '{}'\nexit 0",
+            env_file.display()
+        ));
+        let ctx = test_ctx(&tmp);
+        let repo = "owner/name";
+        let clone = create_clone(&ctx, repo);
+        let mut target = test_repo(repo);
+        target.gh_config_dir = Some("/tmp/gh-example".to_string());
+
+        fetch_origin(&ctx, &target).unwrap();
+
+        assert_eq!(fs::read_to_string(&env_file).unwrap(), "/tmp/gh-example");
+        assert_eq!(fake.calls()[0].cwd, canonical(&clone));
+    }
+
+    #[test]
     fn ensure_clone_clones_then_fetches_with_exact_argv_and_cwd() {
         let tmp = tempfile::tempdir().unwrap();
         let fake = FakeGit::new("exit 0");
@@ -615,7 +654,7 @@ mod tests {
         let repo = "owner/name";
         let expected_clone = ctx.repo_dir(repo).unwrap();
 
-        let clone = ensure_clone(&ctx, repo).unwrap();
+        let clone = ensure_clone(&ctx, &test_repo(repo)).unwrap();
         assert_eq!(clone, expected_clone);
         assert!(clone.parent().unwrap().is_dir());
 
@@ -629,7 +668,7 @@ mod tests {
         );
 
         fs::create_dir_all(&expected_clone).unwrap();
-        let clone_again = ensure_clone(&ctx, repo).unwrap();
+        let clone_again = ensure_clone(&ctx, &test_repo(repo)).unwrap();
         assert_eq!(clone_again, expected_clone);
 
         let calls = fake.calls();
@@ -649,7 +688,7 @@ mod tests {
         let repo = "owner/name";
         let clone = create_clone(&ctx, repo);
 
-        fetch_origin(&ctx, repo).unwrap();
+        fetch_origin(&ctx, &test_repo(repo)).unwrap();
 
         let calls = fake.calls();
         assert_eq!(calls.len(), 1);
@@ -663,7 +702,7 @@ mod tests {
     #[test]
     fn ls_remote_checks_github_https_url() {
         let fake = FakeGit::new("exit 0");
-        ls_remote("owner/name").unwrap();
+        ls_remote(&test_repo("owner/name")).unwrap();
 
         let calls = fake.calls();
         assert_eq!(calls.len(), 1);
@@ -674,7 +713,10 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(calls[0].cwd, canonical(&cwd));
 
-        assert!(matches!(ls_remote("bad-name"), Err(LumenError::Usage(_))));
+        assert!(matches!(
+            ls_remote(&test_repo("bad-name")),
+            Err(LumenError::Usage(_))
+        ));
     }
 
     #[test]
@@ -863,8 +905,8 @@ exit 0"#;
         assert!(!branch_exists(&ctx, repo, "missing").unwrap());
 
         delete_local_branch(&ctx, repo, "lumen/issue-1-fix").unwrap();
-        delete_remote_branch(&ctx, repo, "lumen/issue-1-fix").unwrap();
-        delete_remote_branch(&ctx, repo, "lumen/missing").unwrap();
+        delete_remote_branch(&ctx, &test_repo(repo), "lumen/issue-1-fix").unwrap();
+        delete_remote_branch(&ctx, &test_repo(repo), "lumen/missing").unwrap();
 
         let calls = fake.calls();
         assert_call(
@@ -898,8 +940,8 @@ exit 0"#;
         fs::create_dir_all(&wt).unwrap();
         let cwd = canonical(&wt);
 
-        push_branch(&wt, "lumen/issue-1-fix").unwrap();
-        push_force_with_lease(&wt, "lumen/issue-1-fix").unwrap();
+        push_branch(&wt, "lumen/issue-1-fix", &test_repo("owner/name")).unwrap();
+        push_force_with_lease(&wt, "lumen/issue-1-fix", &test_repo("owner/name")).unwrap();
         rebase_onto(&wt, "origin/main").unwrap();
         merge_squash_no_commit(&wt, "lumen/issue-1-fix").unwrap();
 
@@ -1243,7 +1285,7 @@ exit 0"#
 
         let keep_paths = vec![keep_path.clone()];
         let keep_branches = vec!["lumen/issue-1-keep".to_string()];
-        prune_stale(&ctx, repo, &keep_paths, &keep_branches).unwrap();
+        prune_stale(&ctx, &test_repo(repo), &keep_paths, &keep_branches).unwrap();
 
         let calls = fake.calls();
         assert!(has_call(
@@ -1316,6 +1358,6 @@ exit 0"#
         let ctx = test_ctx(&tmp);
         let keep_paths: Vec<PathBuf> = Vec::new();
         let keep_branches: Vec<String> = Vec::new();
-        prune_stale(&ctx, "owner/name", &keep_paths, &keep_branches).unwrap();
+        prune_stale(&ctx, &test_repo("owner/name"), &keep_paths, &keep_branches).unwrap();
     }
 }

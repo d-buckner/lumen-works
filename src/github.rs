@@ -5,6 +5,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{CommandOutput, LumenError};
+use crate::store::Repo;
 
 const ISSUE_LIST_LIMIT: usize = 1000;
 const LABEL_LIST_LIMIT: &str = "1000";
@@ -84,10 +85,13 @@ pub struct CreatedIssue {
     pub url: String,
 }
 
-pub fn gh(args: &[&str], repo: Option<&str>) -> Result<CommandOutput, LumenError> {
-    let full_args = build_gh_args(args, repo);
-    let output = Command::new("gh")
-        .args(&full_args)
+fn execute_gh(full_args: &[String], repo: Option<&Repo>) -> Result<CommandOutput, LumenError> {
+    let mut command = Command::new("gh");
+    command.args(full_args);
+    if let Some(repo) = repo {
+        repo.apply_auth(&mut command);
+    }
+    let output = command
         .output()
         .map_err(|e| LumenError::Runtime(format!("could not run gh: {e}")))?;
     let result = CommandOutput {
@@ -96,25 +100,39 @@ pub fn gh(args: &[&str], repo: Option<&str>) -> Result<CommandOutput, LumenError
         code: output.status.code().unwrap_or(-1),
     };
     if !result.success() {
-        eprintln!("{}", failure_summary(&full_args, &result));
+        eprintln!("{}", failure_summary(full_args, &result));
     }
     Ok(result)
 }
 
-fn gh_ok(args: &[&str], repo: Option<&str>) -> Result<CommandOutput, LumenError> {
-    let full_args = build_gh_args(args, repo);
-    let output = gh(args, repo)?;
+fn gh_ok_full(full_args: &[String], repo: Option<&Repo>) -> Result<CommandOutput, LumenError> {
+    let output = execute_gh(full_args, repo)?;
     if output.success() {
         Ok(output)
     } else {
         Err(LumenError::CommandFailed {
             program: "gh".to_string(),
-            args: full_args,
+            args: full_args.to_vec(),
             stdout: output.stdout,
             stderr: output.stderr,
             code: output.code,
         })
     }
+}
+
+pub fn gh(args: &[&str], repo: Option<&Repo>) -> Result<CommandOutput, LumenError> {
+    let full_args = build_gh_args(args, repo.map(|r| r.name.as_str()));
+    execute_gh(&full_args, repo)
+}
+
+fn gh_ok(args: &[&str], repo: Option<&Repo>) -> Result<CommandOutput, LumenError> {
+    let full_args = build_gh_args(args, repo.map(|r| r.name.as_str()));
+    gh_ok_full(&full_args, repo)
+}
+
+fn gh_raw_ok(args: &[&str], repo: Option<&Repo>) -> Result<CommandOutput, LumenError> {
+    let full_args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+    gh_ok_full(&full_args, repo)
 }
 
 fn build_gh_args(args: &[&str], repo: Option<&str>) -> Vec<String> {
@@ -157,12 +175,20 @@ where
 }
 
 pub fn auth_status() -> Result<(), LumenError> {
-    gh_ok(&["auth", "status"], None)?;
+    gh_raw_ok(&["auth", "status"], None)?;
     Ok(())
 }
 
-pub fn default_branch(repo: &str) -> Result<String, LumenError> {
-    let out = gh_ok(&["repo", "view", repo, "--json", "defaultBranchRef"], None)?;
+pub fn auth_status_for(repo: &Repo) -> Result<(), LumenError> {
+    gh_raw_ok(&["auth", "status"], Some(repo))?;
+    Ok(())
+}
+
+pub fn default_branch(repo: &Repo) -> Result<String, LumenError> {
+    let out = gh_raw_ok(
+        &["repo", "view", &repo.name, "--json", "defaultBranchRef"],
+        Some(repo),
+    )?;
     let view: RawRepoView = parse_json("gh repo view", &out.stdout)?;
     let name = view
         .default_branch_ref
@@ -170,13 +196,14 @@ pub fn default_branch(repo: &str) -> Result<String, LumenError> {
         .unwrap_or_default();
     if name.trim().is_empty() {
         return Err(LumenError::Runtime(format!(
-            "repository '{repo}' has no default branch"
+            "repository '{}' has no default branch",
+            repo.name
         )));
     }
     Ok(name)
 }
 
-pub fn list_ready_issues(repo: &str, label: &str) -> Result<Vec<ReadyIssue>, LumenError> {
+pub fn list_ready_issues(repo: &Repo, label: &str) -> Result<Vec<ReadyIssue>, LumenError> {
     let limit = ISSUE_LIST_LIMIT.to_string();
     let out = gh_ok(
         &[
@@ -210,7 +237,7 @@ pub fn list_ready_issues(repo: &str, label: &str) -> Result<Vec<ReadyIssue>, Lum
         .collect())
 }
 
-pub fn issue_details(repo: &str, number: i64) -> Result<IssueDetails, LumenError> {
+pub fn issue_details(repo: &Repo, number: i64) -> Result<IssueDetails, LumenError> {
     let number_s = number.to_string();
     let out = gh_ok(
         &[
@@ -237,7 +264,7 @@ pub fn issue_details(repo: &str, number: i64) -> Result<IssueDetails, LumenError
 }
 
 pub fn edit_issue_labels(
-    repo: &str,
+    repo: &Repo,
     number: i64,
     add: &[&str],
     remove: &[&str],
@@ -261,7 +288,7 @@ pub fn edit_issue_labels(
     Ok(())
 }
 
-pub fn list_labels(repo: &str) -> Result<Vec<String>, LumenError> {
+pub fn list_labels(repo: &Repo) -> Result<Vec<String>, LumenError> {
     let out = gh_ok(
         &[
             "label",
@@ -278,7 +305,7 @@ pub fn list_labels(repo: &str) -> Result<Vec<String>, LumenError> {
 }
 
 pub fn ensure_label(
-    repo: &str,
+    repo: &Repo,
     name: &str,
     color: &str,
     description: &str,
@@ -304,7 +331,7 @@ pub fn ensure_label(
     Ok(())
 }
 
-pub fn find_open_pr_for_issue(repo: &str, issue: i64) -> Result<Option<OpenPr>, LumenError> {
+pub fn find_open_pr_for_issue(repo: &Repo, issue: i64) -> Result<Option<OpenPr>, LumenError> {
     let limit = ISSUE_LIST_LIMIT.to_string();
     let out = gh_ok(
         &[
@@ -336,7 +363,7 @@ fn body_fixes_issue(body: &str, issue: i64) -> bool {
 }
 
 pub fn create_pr(
-    repo: &str,
+    repo: &Repo,
     base: &str,
     head: &str,
     title: &str,
@@ -367,7 +394,7 @@ pub fn create_pr(
     })
 }
 
-pub fn view_pr(repo: &str, number: i64) -> Result<PrView, LumenError> {
+pub fn view_pr(repo: &Repo, number: i64) -> Result<PrView, LumenError> {
     let number_s = number.to_string();
     let out = gh_ok(
         &[
@@ -396,7 +423,7 @@ pub fn view_pr(repo: &str, number: i64) -> Result<PrView, LumenError> {
     })
 }
 
-pub fn edit_pr_body(repo: &str, number: i64, body_file: &Path) -> Result<(), LumenError> {
+pub fn edit_pr_body(repo: &Repo, number: i64, body_file: &Path) -> Result<(), LumenError> {
     let number_s = number.to_string();
     let body_file_s = body_file.to_string_lossy().into_owned();
     gh_ok(
@@ -406,7 +433,7 @@ pub fn edit_pr_body(repo: &str, number: i64, body_file: &Path) -> Result<(), Lum
     Ok(())
 }
 
-pub fn list_pr_checks(repo: &str, number: i64) -> Result<Vec<PrCheck>, LumenError> {
+pub fn list_pr_checks(repo: &Repo, number: i64) -> Result<Vec<PrCheck>, LumenError> {
     let number_s = number.to_string();
     let args = [
         "pr",
@@ -415,7 +442,7 @@ pub fn list_pr_checks(repo: &str, number: i64) -> Result<Vec<PrCheck>, LumenErro
         "--json",
         "name,state,bucket,link",
     ];
-    let full_args = build_gh_args(&args, Some(repo));
+    let full_args = build_gh_args(&args, Some(&repo.name));
     let out = gh(&args, Some(repo))?;
     match serde_json::from_str::<Vec<PrCheck>>(&out.stdout) {
         Ok(checks) => Ok(checks),
@@ -437,34 +464,34 @@ pub fn list_pr_checks(repo: &str, number: i64) -> Result<Vec<PrCheck>, LumenErro
     }
 }
 
-pub fn list_comments(repo: &str, number: i64) -> Result<Vec<IssueComment>, LumenError> {
-    let endpoint = format!("repos/{repo}/issues/{number}/comments?per_page=100");
-    let out = gh_ok(&["api", &endpoint], None)?;
+pub fn list_comments(repo: &Repo, number: i64) -> Result<Vec<IssueComment>, LumenError> {
+    let endpoint = format!("repos/{}/issues/{number}/comments?per_page=100", repo.name);
+    let out = gh_raw_ok(&["api", &endpoint], Some(repo))?;
     let raw: Vec<RawComment> = parse_json("gh api issue comments", &out.stdout)?;
     Ok(raw.into_iter().map(RawComment::into_comment).collect())
 }
 
-pub fn create_comment(repo: &str, number: i64, body: &str) -> Result<(), LumenError> {
-    let endpoint = format!("repos/{repo}/issues/{number}/comments");
+pub fn create_comment(repo: &Repo, number: i64, body: &str) -> Result<(), LumenError> {
+    let endpoint = format!("repos/{}/issues/{number}/comments", repo.name);
     let field = format!("body={body}");
-    gh_ok(
+    gh_raw_ok(
         &["api", &endpoint, "--method", "POST", "--raw-field", &field],
-        None,
+        Some(repo),
     )?;
     Ok(())
 }
 
-pub fn update_comment(repo: &str, comment_id: &str, body: &str) -> Result<(), LumenError> {
-    let endpoint = format!("repos/{repo}/issues/comments/{comment_id}");
+pub fn update_comment(repo: &Repo, comment_id: &str, body: &str) -> Result<(), LumenError> {
+    let endpoint = format!("repos/{}/issues/comments/{comment_id}", repo.name);
     let field = format!("body={body}");
-    gh_ok(
+    gh_raw_ok(
         &["api", &endpoint, "--method", "PATCH", "--raw-field", &field],
-        None,
+        Some(repo),
     )?;
     Ok(())
 }
 
-pub fn merge_pr_squash(repo: &str, number: i64, delete_branch: bool) -> Result<(), LumenError> {
+pub fn merge_pr_squash(repo: &Repo, number: i64, delete_branch: bool) -> Result<(), LumenError> {
     let number_s = number.to_string();
     let mut args: Vec<&str> = vec!["pr", "merge", &number_s, "--squash"];
     if delete_branch {
@@ -474,15 +501,15 @@ pub fn merge_pr_squash(repo: &str, number: i64, delete_branch: bool) -> Result<(
     Ok(())
 }
 
-pub fn commit_check_runs(repo: &str, sha: &str) -> Result<CommitCheckRuns, LumenError> {
-    let endpoint = format!("repos/{repo}/commits/{sha}/check-runs?per_page=100");
-    let out = gh_ok(&["api", &endpoint], None)?;
+pub fn commit_check_runs(repo: &Repo, sha: &str) -> Result<CommitCheckRuns, LumenError> {
+    let endpoint = format!("repos/{}/commits/{sha}/check-runs?per_page=100", repo.name);
+    let out = gh_raw_ok(&["api", &endpoint], Some(repo))?;
     let raw: RawCheckRunsResponse = parse_json("gh api commit check runs", &out.stdout)?;
     let commit_url = raw
         .commit_url
         .filter(|url| !url.is_empty())
         .or_else(|| raw.html_url.filter(|url| !url.is_empty()))
-        .unwrap_or_else(|| format!("https://github.com/{repo}/commit/{sha}"));
+        .unwrap_or_else(|| format!("https://github.com/{}/commit/{sha}", repo.name));
     let check_runs = raw
         .check_runs
         .into_iter()
@@ -502,7 +529,7 @@ pub fn commit_check_runs(repo: &str, sha: &str) -> Result<CommitCheckRuns, Lumen
     })
 }
 
-pub fn create_issue(repo: &str, title: &str, body: &str) -> Result<CreatedIssue, LumenError> {
+pub fn create_issue(repo: &Repo, title: &str, body: &str) -> Result<CreatedIssue, LumenError> {
     let out = gh_ok(
         &["issue", "create", "--title", title, "--body", body],
         Some(repo),
@@ -696,6 +723,10 @@ struct RawCheckRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repo(name: &str) -> Repo {
+        crate::test_support::test_repo(name)
+    }
     use crate::test_support::PATH_LOCK;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -785,13 +816,29 @@ mod tests {
     fn command_failure_logs_command_code_and_stderr() {
         let _fake = FakeGh::new("echo boom >&2\nexit 7\n");
         let full_args = build_gh_args(&["issue", "edit", "1"], Some("owner/name"));
-        let output = gh(&["issue", "edit", "1"], Some("owner/name")).unwrap();
+        let output = gh(&["issue", "edit", "1"], Some(&repo("owner/name"))).unwrap();
         assert_eq!(output.code, 7);
         assert_eq!(output.stderr, "boom\n");
         let summary = failure_summary(&full_args, &output);
         assert!(summary.contains("gh issue edit 1 --repo owner/name"));
         assert!(summary.contains("code 7"));
         assert!(summary.contains("boom"));
+    }
+
+    #[test]
+    fn repo_gh_config_dir_is_applied_to_gh_commands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env_file = tmp.path().join("env.txt");
+        let _fake = FakeGh::new(&format!(
+            "printf '%s' \"$GH_CONFIG_DIR\" > '{}'\nprintf '[]'\n",
+            env_file.display()
+        ));
+        let mut target = repo("owner/name");
+        target.gh_config_dir = Some("/tmp/gh-example".to_string());
+
+        assert!(list_labels(&target).unwrap().is_empty());
+
+        assert_eq!(fs::read_to_string(&env_file).unwrap(), "/tmp/gh-example");
     }
 
     #[test]
@@ -820,7 +867,7 @@ mod tests {
             r#"printf '%s' '{"defaultBranchRef":{"name":"trunk"}}'
 "#,
         );
-        assert_eq!(default_branch("owner/name").unwrap(), "trunk");
+        assert_eq!(default_branch(&repo("owner/name")).unwrap(), "trunk");
         assert_eq!(
             fake.only_call(),
             vec!["repo", "view", "owner/name", "--json", "defaultBranchRef"]
@@ -833,7 +880,7 @@ mod tests {
             r#"printf '%s' '{"defaultBranchRef":{}}'
 "#,
         );
-        let err = default_branch("owner/name").unwrap_err();
+        let err = default_branch(&repo("owner/name")).unwrap_err();
         assert!(err.message().contains("no default branch"));
     }
 
@@ -842,7 +889,7 @@ mod tests {
         let body = r#"printf '%s' '[{"number":12,"title":"Fix bug","labels":[{"name":"ready"},{"name":"security"}],"createdAt":"2024-01-02T03:04:05Z"}]'
 "#;
         let fake = FakeGh::new(body);
-        let issues = list_ready_issues("owner/name", "ready").unwrap();
+        let issues = list_ready_issues(&repo("owner/name"), "ready").unwrap();
         assert_eq!(
             issues,
             vec![ReadyIssue {
@@ -876,7 +923,7 @@ mod tests {
         let body = r#"printf '%s' '{"title":"Task","body":"Details","state":"OPEN","labels":[{"name":"ready"}],"comments":[{"id":"IC_node","author":{"login":"alice"},"body":"hi","createdAt":"2024-02-03T04:05:06Z","url":"https://github.com/owner/name/issues/5#issuecomment-999"},{"id":77,"user":{"login":"bob"},"body":"ok","created_at":"2024-02-04T00:00:00Z"}]}'
 "#;
         let fake = FakeGh::new(body);
-        let details = issue_details("owner/name", 5).unwrap();
+        let details = issue_details(&repo("owner/name"), 5).unwrap();
         assert_eq!(details.title, "Task");
         assert_eq!(details.body, "Details");
         assert_eq!(details.state, "OPEN");
@@ -915,7 +962,7 @@ mod tests {
     #[test]
     fn edit_issue_labels_exact_argv_and_empty_lists() {
         let fake = FakeGh::new("exit 0\n");
-        edit_issue_labels("owner/name", 12, &["working"], &["ready", "blocked"]).unwrap();
+        edit_issue_labels(&repo("owner/name"), 12, &["working"], &["ready", "blocked"]).unwrap();
         assert_eq!(
             fake.only_call(),
             vec![
@@ -933,7 +980,7 @@ mod tests {
         drop(fake);
 
         let fake = FakeGh::new("exit 0\n");
-        edit_issue_labels("owner/name", 12, &[], &["ready"]).unwrap();
+        edit_issue_labels(&repo("owner/name"), 12, &[], &["ready"]).unwrap();
         assert_eq!(
             fake.only_call(),
             vec![
@@ -949,7 +996,7 @@ mod tests {
         drop(fake);
 
         let fake = FakeGh::new("exit 0\n");
-        edit_issue_labels("owner/name", 12, &[], &[]).unwrap();
+        edit_issue_labels(&repo("owner/name"), 12, &[], &[]).unwrap();
         assert!(fake.calls().is_empty());
         drop(fake);
     }
@@ -961,7 +1008,7 @@ mod tests {
 "#,
         );
         assert_eq!(
-            list_labels("owner/name").unwrap(),
+            list_labels(&repo("owner/name")).unwrap(),
             vec!["Ready".to_string(), "blocked".to_string()]
         );
         assert_eq!(
@@ -983,7 +1030,7 @@ mod tests {
             r#"printf '%s' '[{"name":"ready"}]'
 "#,
         );
-        ensure_label("owner/name", "Ready", "0e8a16", "Ready for work").unwrap();
+        ensure_label(&repo("owner/name"), "Ready", "0e8a16", "Ready for work").unwrap();
         assert_eq!(fake.calls().len(), 1);
         drop(fake);
 
@@ -995,7 +1042,13 @@ else
 fi
 "#,
         );
-        ensure_label("owner/name", "working", "fbca04", "One run owns the issue").unwrap();
+        ensure_label(
+            &repo("owner/name"),
+            "working",
+            "fbca04",
+            "One run owns the issue",
+        )
+        .unwrap();
         let calls = fake.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(
@@ -1020,7 +1073,9 @@ fi
         let body = r#"printf '%s' '[{"number":1,"body":"This fixes #12 inline","headRefName":"other"},{"number":2,"body":"Fixes #123\n","headRefName":"other2"},{"number":3,"body":"Summary\n\nFixes #12\n\nMore text","headRefName":"lumen/issue-12-fix"}]'
 "#;
         let fake = FakeGh::new(body);
-        let pr = find_open_pr_for_issue("owner/name", 12).unwrap().unwrap();
+        let pr = find_open_pr_for_issue(&repo("owner/name"), 12)
+            .unwrap()
+            .unwrap();
         assert_eq!(pr.number, 3);
         assert_eq!(pr.head_branch, "lumen/issue-12-fix");
         assert_eq!(
@@ -1046,15 +1101,23 @@ fi
             r#"printf '%s' '[{"number":1,"body":"Fixes #123","headRefName":"b"},{"number":2,"body":"See Fixes #12 above","headRefName":"c"}]'
 "#,
         );
-        assert!(find_open_pr_for_issue("owner/name", 12).unwrap().is_none());
+        assert!(find_open_pr_for_issue(&repo("owner/name"), 12)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
     fn create_pr_exact_argv_and_parses_number() {
         let fake = FakeGh::new("echo 'https://github.com/owner/name/pull/42'\n");
         let path = Path::new("/tmp/pr-body.md");
-        let number =
-            create_pr("owner/name", "main", "lumen/issue-12-fix", "Fix bug", path).unwrap();
+        let number = create_pr(
+            &repo("owner/name"),
+            "main",
+            "lumen/issue-12-fix",
+            "Fix bug",
+            path,
+        )
+        .unwrap();
         assert_eq!(number, 42);
         assert_eq!(
             fake.only_call(),
@@ -1081,7 +1144,7 @@ fi
             r#"printf '%s' '{"state":"OPEN","number":42,"url":"https://github.com/owner/name/pull/42","body":"Fixes #12","headRefName":"lumen/issue-12-fix","headRefOid":"abc123","baseRefName":"main","title":"Fix bug"}'
 "#,
         );
-        let view = view_pr("owner/name", 42).unwrap();
+        let view = view_pr(&repo("owner/name"), 42).unwrap();
         assert_eq!(view.state, "OPEN");
         assert_eq!(view.number, 42);
         assert_eq!(view.url, "https://github.com/owner/name/pull/42");
@@ -1109,7 +1172,7 @@ fi
             r#"printf '%s' '{"state":"MERGED","number":42,"url":"u","body":null,"headRefName":"b","headRefOid":"abc","baseRefName":"main","mergeCommit":{"oid":"def456"},"title":"t"}'
 "#,
         );
-        let view = view_pr("owner/name", 42).unwrap();
+        let view = view_pr(&repo("owner/name"), 42).unwrap();
         assert_eq!(view.merge_commit, Some("def456".to_string()));
         assert_eq!(view.body, "");
     }
@@ -1117,7 +1180,7 @@ fi
     #[test]
     fn edit_pr_body_exact_argv() {
         let fake = FakeGh::new("exit 0\n");
-        edit_pr_body("owner/name", 42, Path::new("/tmp/pr-body.md")).unwrap();
+        edit_pr_body(&repo("owner/name"), 42, Path::new("/tmp/pr-body.md")).unwrap();
         assert_eq!(
             fake.only_call(),
             vec![
@@ -1138,7 +1201,7 @@ fi
 exit 8
 "#;
         let fake = FakeGh::new(body);
-        let checks = list_pr_checks("owner/name", 42).unwrap();
+        let checks = list_pr_checks(&repo("owner/name"), 42).unwrap();
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[0].name, "test");
         assert_eq!(checks[0].state, "PENDING");
@@ -1162,13 +1225,13 @@ exit 8
     #[test]
     fn list_pr_checks_rejects_malformed_json() {
         let fake = FakeGh::new("echo 'not json'\nexit 0\n");
-        let err = list_pr_checks("owner/name", 42).unwrap_err();
+        let err = list_pr_checks(&repo("owner/name"), 42).unwrap_err();
         assert!(matches!(err, LumenError::Runtime(_)));
         assert!(err.message().contains("could not parse"));
         drop(fake);
 
         let _fake = FakeGh::new("echo 'not json'\nexit 2\n");
-        let err = list_pr_checks("owner/name", 42).unwrap_err();
+        let err = list_pr_checks(&repo("owner/name"), 42).unwrap_err();
         assert!(matches!(err, LumenError::CommandFailed { code: 2, .. }));
     }
 
@@ -1178,7 +1241,7 @@ exit 8
             r#"printf '%s' '[{"id":55,"user":{"login":"alice"},"body":"first","created_at":"2024-01-01T00:00:00Z"}]'
 "#,
         );
-        let comments = list_comments("owner/name", 12).unwrap();
+        let comments = list_comments(&repo("owner/name"), 12).unwrap();
         assert_eq!(
             comments,
             vec![IssueComment {
@@ -1195,7 +1258,7 @@ exit 8
         drop(fake);
 
         let fake = FakeGh::new("exit 0\n");
-        create_comment("owner/name", 12, "hello\nworld").unwrap();
+        create_comment(&repo("owner/name"), 12, "hello\nworld").unwrap();
         assert_eq!(
             fake.only_call(),
             vec![
@@ -1210,7 +1273,7 @@ exit 8
         drop(fake);
 
         let fake = FakeGh::new("exit 0\n");
-        update_comment("owner/name", "55", "updated").unwrap();
+        update_comment(&repo("owner/name"), "55", "updated").unwrap();
         assert_eq!(
             fake.only_call(),
             vec![
@@ -1228,7 +1291,7 @@ exit 8
     #[test]
     fn merge_pr_squash_exact_argv() {
         let fake = FakeGh::new("exit 0\n");
-        merge_pr_squash("owner/name", 42, true).unwrap();
+        merge_pr_squash(&repo("owner/name"), 42, true).unwrap();
         assert_eq!(
             fake.only_call(),
             vec![
@@ -1244,7 +1307,7 @@ exit 8
         drop(fake);
 
         let fake = FakeGh::new("exit 0\n");
-        merge_pr_squash("owner/name", 42, false).unwrap();
+        merge_pr_squash(&repo("owner/name"), 42, false).unwrap();
         assert_eq!(
             fake.only_call(),
             vec!["pr", "merge", "42", "--squash", "--repo", "owner/name"]
@@ -1258,7 +1321,7 @@ exit 8
             r#"printf '%s' '{"total_count":2,"check_runs":[{"name":"build","status":"completed","conclusion":"success","details_url":"https://example.test/build"},{"name":"test","status":"in_progress","conclusion":null,"html_url":"https://example.test/test"}]}'
 "#,
         );
-        let result = commit_check_runs("owner/name", "abc123").unwrap();
+        let result = commit_check_runs(&repo("owner/name"), "abc123").unwrap();
         assert_eq!(
             result.commit_url.as_deref(),
             Some("https://github.com/owner/name/commit/abc123")
@@ -1293,7 +1356,7 @@ exit 8
             r#"printf '%s' '{"commit_url":"https://github.example/commit/abc123","check_runs":[]}'
 "#,
         );
-        let result = commit_check_runs("owner/name", "abc123").unwrap();
+        let result = commit_check_runs(&repo("owner/name"), "abc123").unwrap();
         assert_eq!(
             result.commit_url.as_deref(),
             Some("https://github.example/commit/abc123")
@@ -1304,8 +1367,12 @@ exit 8
     #[test]
     fn create_issue_exact_argv_and_parses_number_and_url() {
         let fake = FakeGh::new("echo 'https://github.com/owner/name/issues/77'\n");
-        let issue =
-            create_issue("owner/name", "Base branch CI failed", "See #42\nMerge abc").unwrap();
+        let issue = create_issue(
+            &repo("owner/name"),
+            "Base branch CI failed",
+            "See #42\nMerge abc",
+        )
+        .unwrap();
         assert_eq!(
             issue,
             CreatedIssue {

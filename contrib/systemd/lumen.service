@@ -8,6 +8,8 @@ Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 StandardOutput=journal
 StandardError=journal
 Restart=no
+# Spawned run-issue children must outlive this oneshot tick.
+KillMode=process
 
 # Edit ExecStart if the lumen binary is installed elsewhere.
 # Add the directory of each configured agent_command to PATH, such as the

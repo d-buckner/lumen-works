@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::write_jsonl_line;
 use crate::config::{
-    ensure_private_dir, is_active_phase, parse_repo_name, Ctx, DEFAULT_AGENT_COMMAND,
-    LABEL_BLOCKED, LABEL_HUMAN_REVIEW, LABEL_READY, LABEL_WORKING, SETTING_GLOBAL_MAX_CONCURRENT,
+    ensure_private_dir, is_active_phase, parse_repo_name, Ctx, LABEL_BLOCKED, LABEL_HUMAN_REVIEW,
+    LABEL_READY, LABEL_WORKING, SETTING_GLOBAL_MAX_CONCURRENT,
 };
 use crate::error::LumenError;
 use crate::git;
@@ -282,6 +282,8 @@ pub struct RepoAddRequest {
     pub high_risk_paths: Vec<String>,
     #[serde(default)]
     pub agent_command: Option<String>,
+    #[serde(default)]
+    pub gh_config_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,6 +301,8 @@ pub struct RepoSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_risk_paths: Option<String>,
     pub agent_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gh_config_dir: Option<String>,
     pub clone_path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue_template_note: Option<String>,
@@ -489,7 +493,7 @@ pub fn status(ctx: &Ctx, filter: StatusFilter) -> Result<StatusReport, LumenErro
                 continue;
             }
         }
-        for issue in github::list_ready_issues(&repo.name, &repo.ready_label)? {
+        for issue in github::list_ready_issues(repo, &repo.ready_label)? {
             queue.push(QueuedIssue {
                 repo: repo.name.clone(),
                 issue: issue.number,
@@ -780,7 +784,7 @@ pub fn cancel(ctx: &Ctx, target: &Target, client: Client) -> Result<CancelResult
             deleted_branch = true;
         }
         let remote_branches = git::list_remote_lumen_branches(ctx, &run.repo)?;
-        git::delete_remote_branch(ctx, &run.repo, &run.branch)?;
+        git::delete_remote_branch(ctx, &repo, &run.branch)?;
         if remote_branches.iter().any(|branch| branch == &run.branch) {
             deleted_branch = true;
         }
@@ -793,7 +797,7 @@ pub fn cancel(ctx: &Ctx, target: &Target, client: Client) -> Result<CancelResult
         }
     }
     let remove_refs: Vec<&str> = labels_removed.iter().map(String::as_str).collect();
-    github::edit_issue_labels(&run.repo, run.issue, &[], &remove_refs)?;
+    github::edit_issue_labels(&repo, run.issue, &[], &remove_refs)?;
 
     store.immediate_transaction(|tx| -> Result<(), LumenError> {
         tx.block_run(run.id, "cancelled")?;
@@ -832,6 +836,7 @@ fn repo_summary(ctx: &Ctx, repo: &Repo) -> Result<RepoSummary, LumenError> {
         base_push_checks: repo.base_push_checks.clone(),
         high_risk_paths: repo.high_risk_paths.clone(),
         agent_command: repo.agent_command.clone(),
+        gh_config_dir: repo.gh_config_dir.clone(),
         clone_path: ctx.repo_dir(&repo.name)?,
         issue_template_note: None,
         labels_created: Vec::new(),
@@ -929,6 +934,37 @@ fn issue_template_note(clone: &Path, guidance: &[String]) -> String {
     note
 }
 
+fn normalize_gh_config_dir(raw: &str) -> Result<String, LumenError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return Err(LumenError::Usage(
+            "gh_config_dir must be a directory path".to_string(),
+        ));
+    }
+    let expanded = if trimmed == "~" {
+        PathBuf::from(std::env::var("HOME").unwrap_or_default())
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    let path = fs::canonicalize(&expanded).map_err(|e| {
+        LumenError::Usage(format!(
+            "gh_config_dir '{}' could not be read: {e}",
+            expanded.display()
+        ))
+    })?;
+    if !path.is_dir() {
+        return Err(LumenError::Usage(format!(
+            "gh_config_dir '{}' is not a directory",
+            path.display()
+        )));
+    }
+    path.to_str()
+        .map(str::to_string)
+        .ok_or_else(|| LumenError::Usage("gh_config_dir path is not valid UTF-8".to_string()))
+}
+
 pub fn repo_add(ctx: &Ctx, request: RepoAddRequest) -> Result<RepoSummary, LumenError> {
     parse_repo_name(&request.name)?;
     if request.validate_command.trim().is_empty() {
@@ -961,74 +997,10 @@ pub fn repo_add(ctx: &Ctx, request: RepoAddRequest) -> Result<RepoSummary, Lumen
         }
     }
     merge::validate_high_risk_paths(&request.high_risk_paths)?;
-    let agent_command = request
-        .agent_command
-        .clone()
-        .unwrap_or_else(|| DEFAULT_AGENT_COMMAND.to_string());
-    if agent_command.trim().is_empty() {
-        return Err(LumenError::Usage(
-            "agent command must not be empty".to_string(),
-        ));
-    }
-
-    let store = Store::open(ctx)?;
-    if store.get_repo(&request.name)?.is_some() {
-        return Err(LumenError::Usage(format!(
-            "repository '{}' is already configured; use 'lumen repo set {} max_concurrent <n>' to update it",
-            request.name, request.name
-        )));
-    }
-
-    github::auth_status()?;
-    git::ls_remote(&request.name)?;
-    let base_branch = match &request.base_branch {
-        Some(base_branch) => base_branch.clone(),
-        None => github::default_branch(&request.name)?,
+    let gh_config_dir = match &request.gh_config_dir {
+        Some(raw) => Some(normalize_gh_config_dir(raw)?),
+        None => None,
     };
-
-    let ready_label = request
-        .ready_label
-        .clone()
-        .unwrap_or_else(|| LABEL_READY.to_string());
-    let desired_labels = [
-        (
-            ready_label.as_str(),
-            "0e8a16",
-            "Issue is eligible for work.",
-        ),
-        (LABEL_WORKING, "fbca04", "One run owns the issue."),
-        (LABEL_BLOCKED, "d93f0b", "Human action is required."),
-        (
-            LABEL_HUMAN_REVIEW,
-            "5319e7",
-            "A person must review the PR before merge.",
-        ),
-    ];
-    let existing = github::list_labels(&request.name)?;
-    let existing_lower: Vec<String> = existing
-        .iter()
-        .map(|label| label.to_ascii_lowercase())
-        .collect();
-    let mut labels_present = Vec::new();
-    let mut labels_created = Vec::new();
-    let mut ensured = HashSet::new();
-    for (label, color, description) in desired_labels {
-        let lower = label.to_ascii_lowercase();
-        if !ensured.insert(lower.clone()) {
-            continue;
-        }
-        if existing_lower.contains(&lower) {
-            labels_present.push(label.to_string());
-        } else {
-            github::ensure_label(&request.name, label, color, description)?;
-            labels_created.push(label.to_string());
-        }
-    }
-
-    let clone_path = git::ensure_clone(ctx, &request.name)?;
-    let guidance = read_repository_guidance(&clone_path);
-    let template_note = issue_template_note(&clone_path, &guidance);
-
     let high_risk_paths: Vec<String> = request
         .high_risk_paths
         .iter()
@@ -1054,18 +1026,82 @@ pub fn repo_add(ctx: &Ctx, request: RepoAddRequest) -> Result<RepoSummary, Lumen
         .pr_body_check
         .clone()
         .filter(|check| !check.trim().is_empty());
-    let new_repo = NewRepo {
+
+    let store = Store::open(ctx)?;
+    if store.get_repo(&request.name)?.is_some() {
+        return Err(LumenError::Usage(format!(
+            "repository '{}' is already configured; use 'lumen repo set {} max_concurrent <n>' to update it",
+            request.name, request.name
+        )));
+    }
+
+    let mut new_repo = NewRepo {
         name: request.name.clone(),
-        base_branch,
+        base_branch: request
+            .base_branch
+            .clone()
+            .unwrap_or_else(|| "pending".to_string()),
         validate_command: request.validate_command.clone(),
-        ready_label: Some(ready_label),
+        ready_label: request.ready_label.clone(),
         max_concurrent: request.max_concurrent,
         max_auto_diff_lines: request.max_auto_diff_lines,
         pr_body_check,
         base_push_checks,
         high_risk_paths,
-        agent_command: Some(agent_command),
+        agent_command: request.agent_command.clone(),
+        gh_config_dir: gh_config_dir.clone(),
     };
+    let mut preview = new_repo.resolve()?;
+
+    github::auth_status_for(&preview)?;
+    git::ls_remote(&preview)?;
+    let base_branch = match &request.base_branch {
+        Some(base_branch) => base_branch.clone(),
+        None => github::default_branch(&preview)?,
+    };
+    preview.base_branch = base_branch.clone();
+    new_repo.base_branch = base_branch;
+
+    let ready_label = preview.ready_label.clone();
+    let desired_labels = [
+        (
+            ready_label.as_str(),
+            "0e8a16",
+            "Issue is eligible for work.",
+        ),
+        (LABEL_WORKING, "fbca04", "One run owns the issue."),
+        (LABEL_BLOCKED, "d93f0b", "Human action is required."),
+        (
+            LABEL_HUMAN_REVIEW,
+            "5319e7",
+            "A person must review the PR before merge.",
+        ),
+    ];
+    let existing = github::list_labels(&preview)?;
+    let existing_lower: Vec<String> = existing
+        .iter()
+        .map(|label| label.to_ascii_lowercase())
+        .collect();
+    let mut labels_present = Vec::new();
+    let mut labels_created = Vec::new();
+    let mut ensured = HashSet::new();
+    for (label, color, description) in desired_labels {
+        let lower = label.to_ascii_lowercase();
+        if !ensured.insert(lower.clone()) {
+            continue;
+        }
+        if existing_lower.contains(&lower) {
+            labels_present.push(label.to_string());
+        } else {
+            github::ensure_label(&preview, label, color, description)?;
+            labels_created.push(label.to_string());
+        }
+    }
+
+    let clone_path = git::ensure_clone(ctx, &preview)?;
+    let guidance = read_repository_guidance(&clone_path);
+    let template_note = issue_template_note(&clone_path, &guidance);
+
     let stored = store.insert_repo(&new_repo)?;
     ctx.ensure_state_dir()?;
     ensure_private_dir(&ctx.locks_dir())?;
@@ -1109,6 +1145,43 @@ pub fn repo_set_max_concurrent(
             ("repo", stored.name.clone()),
             ("key", "max_concurrent".to_string()),
             ("value", stored.max_concurrent.to_string()),
+        ],
+    )?;
+    repo_summary(ctx, &stored)
+}
+
+pub fn repo_set_gh_config_dir(
+    ctx: &Ctx,
+    repo: &str,
+    value: &str,
+    client: Client,
+) -> Result<RepoSummary, LumenError> {
+    parse_repo_name(repo)?;
+    let trimmed = value.trim();
+    let gh_config_dir = if trimmed.is_empty() || trimmed == "-" {
+        None
+    } else {
+        Some(normalize_gh_config_dir(trimmed)?)
+    };
+    let store = Store::open(ctx)?;
+    store.set_repo_gh_config_dir(repo, gh_config_dir.as_deref())?;
+    let stored = store
+        .get_repo(repo)?
+        .ok_or_else(|| LumenError::NotFound(format!("repository '{repo}' not found")))?;
+    write_audit(
+        ctx,
+        client,
+        "repo_set_gh_config_dir",
+        &[
+            ("repo", stored.name.clone()),
+            ("key", "gh_config_dir".to_string()),
+            (
+                "value",
+                stored
+                    .gh_config_dir
+                    .clone()
+                    .unwrap_or_else(|| "-".to_string()),
+            ),
         ],
     )?;
     repo_summary(ctx, &stored)
@@ -1382,8 +1455,27 @@ pub fn doctor(ctx: &Ctx) -> Result<DoctorReport, LumenError> {
             clone_detail,
         ));
 
+        if repo.gh_config_dir.is_some() {
+            checks.push(match github::auth_status_for(repo) {
+                Ok(()) => doc_check(
+                    format!("repo {} gh auth", repo.name),
+                    true,
+                    format!("repository '{}' gh auth works", repo.name),
+                ),
+                Err(_) => doc_check(
+                    format!("repo {} gh auth", repo.name),
+                    false,
+                    format!(
+                        "repository '{}' gh auth failed; check gh_config_dir '{}'",
+                        repo.name,
+                        repo.gh_config_dir.as_deref().unwrap_or("")
+                    ),
+                ),
+            });
+        }
+
         let desired = unique_labels(repo);
-        let (labels_ok, labels_detail) = match github::list_labels(&repo.name) {
+        let (labels_ok, labels_detail) = match github::list_labels(repo) {
             Ok(existing) => {
                 let missing: Vec<String> = desired
                     .iter()
@@ -1420,7 +1512,7 @@ pub fn doctor(ctx: &Ctx) -> Result<DoctorReport, LumenError> {
             labels_detail,
         ));
 
-        let (access_ok, access_detail) = match git::ls_remote(&repo.name) {
+        let (access_ok, access_detail) = match git::ls_remote(repo) {
             Ok(()) => (true, format!("repository '{}' git access works", repo.name)),
             Err(_) => (
                 false,
@@ -2772,6 +2864,7 @@ done
             base_push_checks: vec!["cargo test".to_string(), "cargo clippy".to_string()],
             high_risk_paths: vec!["internal/auth/".to_string(), "Cargo.lock".to_string()],
             agent_command: Some("custom-agent".to_string()),
+            gh_config_dir: None,
         };
         let summary = repo_add(&ctx, request).unwrap();
         let clone_path = ctx.repo_dir("owner/name").unwrap();
@@ -3042,6 +3135,55 @@ done
                 .unwrap()
                 .max_concurrent,
             5
+        );
+    }
+
+    #[test]
+    fn repo_set_gh_config_dir_updates_clears_and_audits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::with_state_dir(tmp.path().join("state"));
+        let store = Store::open(&ctx).unwrap();
+        insert_repo(&store, "owner/name", None);
+        let config_dir = tmp.path().join("gh-config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let expected = fs::canonicalize(&config_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let summary = repo_set_gh_config_dir(
+            &ctx,
+            "owner/name",
+            &config_dir.to_string_lossy(),
+            Client::Cli,
+        )
+        .unwrap();
+        assert_eq!(summary.gh_config_dir.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            store
+                .get_repo("owner/name")
+                .unwrap()
+                .unwrap()
+                .gh_config_dir
+                .as_deref(),
+            Some(expected.as_str())
+        );
+        let lines = audit_lines(&ctx);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("action=repo_set_gh_config_dir"));
+        assert!(lines[0].contains("key=gh_config_dir"));
+
+        let missing = tmp.path().join("missing");
+        let err =
+            repo_set_gh_config_dir(&ctx, "owner/name", &missing.to_string_lossy(), Client::Cli)
+                .unwrap_err();
+        assert!(matches!(err, LumenError::Usage(_)));
+
+        let cleared = repo_set_gh_config_dir(&ctx, "owner/name", "-", Client::Cli).unwrap();
+        assert_eq!(cleared.gh_config_dir, None);
+        assert_eq!(
+            store.get_repo("owner/name").unwrap().unwrap().gh_config_dir,
+            None
         );
     }
 

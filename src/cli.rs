@@ -164,6 +164,7 @@ fn print_repo_help() {
     println!("Commands:");
     println!("  repo add  lumen repo add owner/name --validate './scripts/validate --tier pr'");
     println!("  repo set  lumen repo set owner/name max_concurrent 2");
+    println!("            lumen repo set owner/name gh_config_dir /home/user/.config/gh-repo");
     println!();
     println!("Example:");
     println!("  lumen repo set owner/name max_concurrent 2");
@@ -354,6 +355,7 @@ fn cmd_repo_add(
     let mut base_push_checks = Vec::new();
     let mut high_risk_paths = Vec::new();
     let mut agent_command = None;
+    let mut gh_config_dir = None;
     loop {
         match next_arg(parser, cmd)? {
             Some(Long("help")) | Some(Short('h')) => {
@@ -389,6 +391,9 @@ fn cmd_repo_add(
             Some(Long("agent-command")) => {
                 agent_command = Some(option_value(parser, "agent-command", cmd)?)
             }
+            Some(Long("gh-config-dir")) => {
+                gh_config_dir = Some(option_value(parser, "gh-config-dir", cmd)?)
+            }
             Some(Value(value)) => positionals.push(positional_value(value, cmd)?),
             Some(other) => return Err(unexpected_arg(other, cmd)),
             None => break,
@@ -419,6 +424,7 @@ fn cmd_repo_add(
         base_push_checks,
         high_risk_paths,
         agent_command,
+        gh_config_dir,
     };
     let summary = service::repo_add(ctx, request)?;
     if json {
@@ -435,6 +441,9 @@ fn cmd_repo_add(
             list_or_none(&summary.labels_present)
         );
         println!("  clone path: {}", summary.clone_path.display());
+        if let Some(dir) = &summary.gh_config_dir {
+            println!("  gh config dir: {dir}");
+        }
         if let Some(note) = &summary.issue_template_note {
             println!("  issue template: {note}");
         }
@@ -483,15 +492,28 @@ fn cmd_repo_set(
     let repo = positionals.remove(0);
     let key = positionals.remove(0);
     let value = positionals.remove(0);
-    if key != "max_concurrent" {
-        return Err(LumenError::Usage(format!(
-            "unknown repo setting '{key}'; supported setting is max_concurrent; run 'lumen {cmd} --help'"
-        )));
-    }
-    let max_concurrent = parse_positive(&value, "max_concurrent", cmd)?;
-    let summary = service::repo_set_max_concurrent(ctx, &repo, max_concurrent, Client::Cli)?;
+    let summary = match key.as_str() {
+        "max_concurrent" => {
+            let max_concurrent = parse_positive(&value, "max_concurrent", cmd)?;
+            service::repo_set_max_concurrent(ctx, &repo, max_concurrent, Client::Cli)?
+        }
+        "gh_config_dir" => {
+            service::repo_set_gh_config_dir(ctx, &repo, &value, Client::Cli)?
+        }
+        other => {
+            return Err(LumenError::Usage(format!(
+                "unknown repo setting '{other}'; supported settings are max_concurrent and gh_config_dir; run 'lumen {cmd} --help'"
+            )))
+        }
+    };
     if json {
         print_json(&summary)?;
+    } else if key == "gh_config_dir" {
+        println!(
+            "repository {} gh_config_dir set to {}",
+            summary.name,
+            summary.gh_config_dir.as_deref().unwrap_or("-")
+        );
     } else {
         println!(
             "repository {} max_concurrent set to {}",
