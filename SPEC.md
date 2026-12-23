@@ -157,7 +157,7 @@ For each issue it does this:
 7. Merge only when checks pass on the exact merge result and risk gates allow.
 8. Delete the branch and worktree. Post one short result on the issue.
 
-It runs on one machine with one shared GitHub identity. It needs no hosted
+It runs on one machine with per-repository GitHub credentials. It needs no hosted
 service, no webhook server, and no database server. A human can attach to any
 live agent session to watch it or steer it in a new direction.
 
@@ -255,7 +255,8 @@ CREATE TABLE repos (
   pr_body_check TEXT,             -- shell text; empty means no check
   base_push_checks TEXT,          -- JSON array of shell commands run on merged tree
   high_risk_paths TEXT,           -- JSON array of path prefixes
-  agent_command TEXT NOT NULL DEFAULT 'pi'
+  agent_command TEXT NOT NULL DEFAULT 'pi',
+  gh_config_dir TEXT              -- optional per-repo gh CLI config directory
 );
 
 CREATE TABLE runs (
@@ -580,7 +581,8 @@ post a third comment. Do not merge.
    section 3.3. Do not rewrite repository files automatically.
 6. Take flags or prompts for `validate_command`, `pr_body_check` (optional),
    `base_push_checks` (optional), `high_risk_paths` (optional),
-   `max_auto_diff_lines` (default 400), and `agent_command` (default `pi`).
+   `max_auto_diff_lines` (default 400), `agent_command` (default `pi`), and
+   `gh_config_dir` (optional, default ambient `gh` auth).
    Prefer the repository's own validation command, for example
    `./scripts/validate --tier pr`.
 7. Insert the repository row into SQLite. Keep config in the database, not in a

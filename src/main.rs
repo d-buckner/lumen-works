@@ -65,6 +65,22 @@ pub mod test_support {
     }
 
     pub static PATH_LOCK: PathLock = PathLock;
+
+    pub fn test_repo(name: &str) -> crate::store::Repo {
+        crate::store::Repo {
+            name: name.to_string(),
+            base_branch: "main".to_string(),
+            ready_label: "ready".to_string(),
+            max_concurrent: 1,
+            max_auto_diff_lines: 400,
+            validate_command: "true".to_string(),
+            pr_body_check: None,
+            base_push_checks: None,
+            high_risk_paths: None,
+            agent_command: "pi".to_string(),
+            gh_config_dir: None,
+        }
+    }
 }
 
 fn main() {

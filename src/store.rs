@@ -1,3 +1,4 @@
+use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{
@@ -29,7 +30,8 @@ CREATE TABLE IF NOT EXISTS repos (
   pr_body_check TEXT,
   base_push_checks TEXT,
   high_risk_paths TEXT,
-  agent_command TEXT NOT NULL DEFAULT 'pi'
+  agent_command TEXT NOT NULL DEFAULT 'pi',
+  gh_config_dir TEXT
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -49,7 +51,7 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 "#;
 
-const REPO_COLUMNS: &str = "name, base_branch, ready_label, max_concurrent, max_auto_diff_lines, validate_command, pr_body_check, base_push_checks, high_risk_paths, agent_command";
+const REPO_COLUMNS: &str = "name, base_branch, ready_label, max_concurrent, max_auto_diff_lines, validate_command, pr_body_check, base_push_checks, high_risk_paths, agent_command, gh_config_dir";
 
 const RUN_COLUMNS: &str = "id, repo, issue, phase, branch, session_id, base_sha, head_sha, pr_number, lease_until, started_at, updated_at, blocked_reason";
 
@@ -132,6 +134,15 @@ pub struct Repo {
     pub base_push_checks: Option<String>,
     pub high_risk_paths: Option<String>,
     pub agent_command: String,
+    pub gh_config_dir: Option<String>,
+}
+
+impl Repo {
+    pub fn apply_auth(&self, command: &mut Command) {
+        if let Some(dir) = &self.gh_config_dir {
+            command.env("GH_CONFIG_DIR", dir);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +157,7 @@ pub struct NewRepo {
     pub base_push_checks: Option<String>,
     pub high_risk_paths: Option<String>,
     pub agent_command: Option<String>,
+    pub gh_config_dir: Option<String>,
 }
 
 impl NewRepo {
@@ -165,7 +177,57 @@ impl NewRepo {
             base_push_checks: None,
             high_risk_paths: None,
             agent_command: None,
+            gh_config_dir: None,
         }
+    }
+
+    pub fn resolve(&self) -> Result<Repo, LumenError> {
+        parse_repo_name(&self.name)?;
+        if self.base_branch.trim().is_empty() {
+            return Err(LumenError::Usage(
+                "base branch must not be empty".to_string(),
+            ));
+        }
+        if self.validate_command.trim().is_empty() {
+            return Err(LumenError::Usage(
+                "validate command must not be empty".to_string(),
+            ));
+        }
+        let ready_label = self
+            .ready_label
+            .clone()
+            .unwrap_or_else(|| LABEL_READY.to_string());
+        validate_label_text(&ready_label)?;
+        let max_concurrent = self
+            .max_concurrent
+            .unwrap_or(DEFAULT_REPO_MAX_CONCURRENT as i64);
+        validate_positive(max_concurrent, "max_concurrent")?;
+        let max_auto_diff_lines = self
+            .max_auto_diff_lines
+            .unwrap_or(DEFAULT_MAX_AUTO_DIFF_LINES as i64);
+        validate_positive(max_auto_diff_lines, "max_auto_diff_lines")?;
+        let agent_command = self
+            .agent_command
+            .clone()
+            .unwrap_or_else(|| DEFAULT_AGENT_COMMAND.to_string());
+        if agent_command.trim().is_empty() {
+            return Err(LumenError::Usage(
+                "agent command must not be empty".to_string(),
+            ));
+        }
+        Ok(Repo {
+            name: self.name.clone(),
+            base_branch: self.base_branch.clone(),
+            ready_label,
+            max_concurrent,
+            max_auto_diff_lines,
+            validate_command: self.validate_command.clone(),
+            pr_body_check: self.pr_body_check.clone(),
+            base_push_checks: self.base_push_checks.clone(),
+            high_risk_paths: self.high_risk_paths.clone(),
+            agent_command,
+            gh_config_dir: self.gh_config_dir.clone(),
+        })
     }
 }
 
@@ -211,6 +273,7 @@ impl Store {
         }
         conn.execute_batch(&schema_sql())
             .map_err(|e| sqlite_error("create schema", e))?;
+        migrate_schema(&conn)?;
         conn.execute(
             "UPDATE runs SET phase = 'done', lease_until = 0, updated_at = ?1
              WHERE phase = 'blocked' AND EXISTS (
@@ -296,57 +359,18 @@ impl Store {
     }
 
     pub fn insert_repo(&self, repo: &NewRepo) -> Result<Repo, LumenError> {
-        parse_repo_name(&repo.name)?;
-        if repo.base_branch.trim().is_empty() {
-            return Err(LumenError::Usage(
-                "base branch must not be empty".to_string(),
-            ));
-        }
-        if repo.validate_command.trim().is_empty() {
-            return Err(LumenError::Usage(
-                "validate command must not be empty".to_string(),
-            ));
-        }
-        let ready_label = repo
-            .ready_label
-            .clone()
-            .unwrap_or_else(|| LABEL_READY.to_string());
-        validate_label_text(&ready_label)?;
-        let max_concurrent = repo
-            .max_concurrent
-            .unwrap_or(DEFAULT_REPO_MAX_CONCURRENT as i64);
-        validate_positive(max_concurrent, "max_concurrent")?;
-        let max_auto_diff_lines = repo
-            .max_auto_diff_lines
-            .unwrap_or(DEFAULT_MAX_AUTO_DIFF_LINES as i64);
-        validate_positive(max_auto_diff_lines, "max_auto_diff_lines")?;
-        let agent_command = repo
-            .agent_command
-            .clone()
-            .unwrap_or_else(|| DEFAULT_AGENT_COMMAND.to_string());
-        if agent_command.trim().is_empty() {
-            return Err(LumenError::Usage(
-                "agent command must not be empty".to_string(),
-            ));
-        }
-        let stored = Repo {
-            name: repo.name.clone(),
-            base_branch: repo.base_branch.clone(),
-            ready_label,
-            max_concurrent,
-            max_auto_diff_lines,
-            validate_command: repo.validate_command.clone(),
-            pr_body_check: repo.pr_body_check.clone(),
-            base_push_checks: repo.base_push_checks.clone(),
-            high_risk_paths: repo.high_risk_paths.clone(),
-            agent_command,
-        };
+        let stored = repo.resolve()?;
+        self.insert_resolved_repo(&stored)?;
+        Ok(stored)
+    }
+
+    pub fn insert_resolved_repo(&self, stored: &Repo) -> Result<(), LumenError> {
         self.conn
             .execute(
                 "INSERT INTO repos (name, base_branch, ready_label, max_concurrent,
                     max_auto_diff_lines, validate_command, pr_body_check, base_push_checks,
-                    high_risk_paths, agent_command)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    high_risk_paths, agent_command, gh_config_dir)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     stored.name,
                     stored.base_branch,
@@ -358,10 +382,11 @@ impl Store {
                     stored.base_push_checks.as_deref(),
                     stored.high_risk_paths.as_deref(),
                     stored.agent_command,
+                    stored.gh_config_dir.as_deref(),
                 ],
             )
             .map_err(|e| sqlite_error("insert repository", e))?;
-        Ok(stored)
+        Ok(())
     }
 
     pub fn get_repo(&self, name: &str) -> Result<Option<Repo>, LumenError> {
@@ -399,6 +424,23 @@ impl Store {
             .execute(
                 "UPDATE repos SET max_concurrent = ?1 WHERE name = ?2",
                 params![max_concurrent, name],
+            )
+            .map_err(|e| sqlite_error("update repository", e))?;
+        require_changed(changed, || {
+            LumenError::NotFound(format!("repository '{name}' not found"))
+        })
+    }
+
+    pub fn set_repo_gh_config_dir(
+        &self,
+        name: &str,
+        gh_config_dir: Option<&str>,
+    ) -> Result<(), LumenError> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE repos SET gh_config_dir = ?1 WHERE name = ?2",
+                params![gh_config_dir, name],
             )
             .map_err(|e| sqlite_error("update repository", e))?;
         require_changed(changed, || {
@@ -689,6 +731,24 @@ impl Store {
     }
 }
 
+fn migrate_schema(conn: &Connection) -> Result<(), LumenError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(repos)")
+        .map_err(|e| sqlite_error("read repositories schema", e))?;
+    let has_column = stmt
+        .query_map((), |row| row.get::<_, String>(1))
+        .map_err(|e| sqlite_error("read repositories schema", e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| sqlite_error("read repositories schema", e))?
+        .iter()
+        .any(|name| name == "gh_config_dir");
+    if !has_column {
+        conn.execute("ALTER TABLE repos ADD COLUMN gh_config_dir TEXT", ())
+            .map_err(|e| sqlite_error("migrate repositories schema", e))?;
+    }
+    Ok(())
+}
+
 fn row_to_repo(row: &rusqlite::Row<'_>) -> rusqlite::Result<Repo> {
     Ok(Repo {
         name: row.get(0)?,
@@ -701,6 +761,7 @@ fn row_to_repo(row: &rusqlite::Row<'_>) -> rusqlite::Result<Repo> {
         base_push_checks: row.get(7)?,
         high_risk_paths: row.get(8)?,
         agent_command: row.get(9)?,
+        gh_config_dir: row.get(10)?,
     })
 }
 
@@ -846,12 +907,14 @@ mod tests {
                 "base_push_checks",
                 "high_risk_paths",
                 "agent_command",
+                "gh_config_dir",
             ]
         );
         assert_eq!(repos[2].3.as_deref(), Some("'ready'"));
         assert_eq!(repos[3].3.as_deref(), Some("1"));
         assert_eq!(repos[4].3.as_deref(), Some("400"));
         assert_eq!(repos[9].3.as_deref(), Some("'pi'"));
+        assert_eq!(repos[10].3, None);
         assert!(repos[0].4);
 
         let runs = columns("runs");
@@ -1135,6 +1198,7 @@ mod tests {
         assert_eq!(inserted.pr_body_check, None);
         assert_eq!(inserted.base_push_checks, None);
         assert_eq!(inserted.high_risk_paths, None);
+        assert_eq!(inserted.gh_config_dir, None);
         assert_eq!(store.get_repo("owner/name").unwrap().unwrap(), inserted);
 
         let mut full = NewRepo::new("owner/other", "develop", "make test");
@@ -1145,6 +1209,7 @@ mod tests {
         full.base_push_checks = Some(r#"["cargo test","cargo clippy"]"#.to_string());
         full.high_risk_paths = Some(r#"["internal/auth/","Cargo.lock"]"#.to_string());
         full.agent_command = Some("custom-agent".to_string());
+        full.gh_config_dir = Some("/tmp/gh-other".to_string());
         let inserted_full = store.insert_repo(&full).unwrap();
         let got_full = store.get_repo("owner/other").unwrap().unwrap();
         assert_eq!(got_full, inserted_full);
@@ -1164,6 +1229,7 @@ mod tests {
             Some(r#"["internal/auth/","Cargo.lock"]"#)
         );
         assert_eq!(got_full.agent_command, "custom-agent");
+        assert_eq!(got_full.gh_config_dir.as_deref(), Some("/tmp/gh-other"));
 
         let names: Vec<String> = store
             .list_repos()
@@ -1191,10 +1257,74 @@ mod tests {
             store.set_repo_max_concurrent("owner/missing", 2),
             Err(LumenError::NotFound(_))
         ));
+        store
+            .set_repo_gh_config_dir("owner/name", Some("/tmp/gh-name"))
+            .unwrap();
+        assert_eq!(
+            store
+                .get_repo("owner/name")
+                .unwrap()
+                .unwrap()
+                .gh_config_dir
+                .as_deref(),
+            Some("/tmp/gh-name")
+        );
+        store.set_repo_gh_config_dir("owner/name", None).unwrap();
+        assert_eq!(
+            store.get_repo("owner/name").unwrap().unwrap().gh_config_dir,
+            None
+        );
+        assert!(matches!(
+            store.set_repo_gh_config_dir("owner/missing", Some("/tmp/gh")),
+            Err(LumenError::NotFound(_))
+        ));
         assert!(matches!(
             store.insert_repo(&NewRepo::new("owner/name", "main", "./validate")),
             Err(LumenError::Runtime(_))
         ));
+    }
+
+    #[test]
+    fn open_migrates_repositories_table_to_add_gh_config_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::with_state_dir(tmp.path().join("state"));
+        ctx.ensure_state_dir().unwrap();
+        let conn = Connection::open(ctx.db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE repos (
+               name TEXT PRIMARY KEY,
+               base_branch TEXT NOT NULL,
+               ready_label TEXT NOT NULL DEFAULT 'ready',
+               max_concurrent INTEGER NOT NULL DEFAULT 1,
+               max_auto_diff_lines INTEGER NOT NULL DEFAULT 400,
+               validate_command TEXT NOT NULL,
+               pr_body_check TEXT,
+               base_push_checks TEXT,
+               high_risk_paths TEXT,
+               agent_command TEXT NOT NULL DEFAULT 'pi'
+             );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&ctx).unwrap();
+        let repo = store
+            .insert_repo(&NewRepo::new("owner/name", "main", "./validate"))
+            .unwrap();
+        assert_eq!(repo.gh_config_dir, None);
+        store
+            .set_repo_gh_config_dir("owner/name", Some("/tmp/gh-name"))
+            .unwrap();
+        assert_eq!(
+            store
+                .get_repo("owner/name")
+                .unwrap()
+                .unwrap()
+                .gh_config_dir
+                .as_deref(),
+            Some("/tmp/gh-name")
+        );
     }
 
     #[test]

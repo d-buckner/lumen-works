@@ -287,13 +287,13 @@ pub fn cleanup_run_dir_artifacts(ctx: &Ctx, run_id: i64) {
     let _ = fs::remove_file(ctx.pid_path(run_id));
 }
 
-fn cleanup_run_worktree(ctx: &Ctx, repo: &str, run: &Run) -> Result<(), LumenError> {
-    if let Ok(path) = ctx.worktree_path(repo, run.issue, run.id) {
+fn cleanup_run_worktree(ctx: &Ctx, repo: &Repo, run: &Run) -> Result<(), LumenError> {
+    if let Ok(path) = ctx.worktree_path(&repo.name, run.issue, run.id) {
         if path.exists() {
-            let _ = git::remove_worktree(ctx, repo, &path);
+            let _ = git::remove_worktree(ctx, &repo.name, &path);
         }
     }
-    let _ = git::delete_local_branch(ctx, repo, &run.branch);
+    let _ = git::delete_local_branch(ctx, &repo.name, &run.branch);
     let _ = git::delete_remote_branch(ctx, repo, &run.branch);
     Ok(())
 }
@@ -301,7 +301,7 @@ fn cleanup_run_worktree(ctx: &Ctx, repo: &str, run: &Run) -> Result<(), LumenErr
 fn prune_after_run(
     ctx: &Ctx,
     store: &Store,
-    repo: &str,
+    repo: &Repo,
     skip_run_id: i64,
 ) -> Result<(), LumenError> {
     let mut keep_paths = Vec::new();
@@ -323,6 +323,7 @@ fn block_flow(
     ctx: &Ctx,
     store: &Store,
     log: &RunLog,
+    repo: &Repo,
     run: &Run,
     reason: &str,
     question: &Question,
@@ -331,20 +332,20 @@ fn block_flow(
     log.log(&format!("question: {}", question.summary));
     store.block_run(run.id, reason)?;
     github::edit_issue_labels(
-        &run.repo,
+        repo,
         run.issue,
         &[LABEL_BLOCKED],
         &[LABEL_READY, LABEL_WORKING],
     )?;
-    let comments = github::list_comments(&run.repo, run.issue)?;
+    let comments = github::list_comments(repo, run.issue)?;
     let body = blocked_comment_body(run.id, run.issue, reason, question, &ctx.log_path(run.id));
     match unique_question_comment(&comments) {
-        Some(existing) => github::update_comment(&run.repo, &existing.id, &body)?,
-        None => github::create_comment(&run.repo, run.issue, &body)?,
+        Some(existing) => github::update_comment(repo, &existing.id, &body)?,
+        None => github::create_comment(repo, run.issue, &body)?,
     }
     if run.pr_number.is_none() {
-        cleanup_run_worktree(ctx, &run.repo, run)?;
-        prune_after_run(ctx, store, &run.repo, run.id)?;
+        cleanup_run_worktree(ctx, repo, run)?;
+        prune_after_run(ctx, store, repo, run.id)?;
     }
     Ok(())
 }
@@ -529,6 +530,7 @@ fn correct_worktree(
                 ctx,
                 store,
                 log,
+                repo,
                 run,
                 "the agent produced no commits",
                 &question,
@@ -648,7 +650,7 @@ fn handle_pr_phase(
     log: &RunLog,
 ) -> Result<(), LumenError> {
     log.phase(PHASE_PR);
-    let details = github::issue_details(&run.repo, run.issue)?;
+    let details = github::issue_details(repo, run.issue)?;
     let worktree = ctx.worktree_path(&run.repo, run.issue, run.id)?;
     if !worktree.exists() {
         return Err(LumenError::Runtime(format!(
@@ -660,7 +662,7 @@ fn handle_pr_phase(
     let body = match outcome {
         pr_body::BodyCheckOutcome::Accepted(body) => body,
         pr_body::BodyCheckOutcome::Blocked { reason, question } => {
-            block_flow(ctx, store, log, run, &reason, &question)?;
+            block_flow(ctx, store, log, repo, run, &reason, &question)?;
             return Ok(());
         }
     };
@@ -671,11 +673,11 @@ fn handle_pr_phase(
     let body_path = ctx.run_dir(run.id).join("pr-body.md");
     fs::write(&body_path, &body)
         .map_err(|e| LumenError::Runtime(format!("could not write pr-body.md: {e}")))?;
-    git::push_branch(&worktree, &run.branch)?;
+    git::push_branch(&worktree, &run.branch, repo)?;
     let title = details.title.trim().to_string();
 
     let pr_number = if let Some(number) = run.pr_number {
-        let view = github::view_pr(&run.repo, number)?;
+        let view = github::view_pr(repo, number)?;
         if view.state.eq_ignore_ascii_case("MERGED") {
             log.log("PR is already merged; advancing to merge phase");
             store.set_run_phase(run.id, PHASE_MERGE)?;
@@ -696,6 +698,7 @@ fn handle_pr_phase(
                 ctx,
                 store,
                 log,
+                repo,
                 run,
                 &format!("PR #{number} is closed without merge"),
                 &question,
@@ -703,10 +706,10 @@ fn handle_pr_phase(
             return Ok(());
         }
         if view.body.trim() != body.trim() {
-            github::edit_pr_body(&run.repo, number, &body_path)?;
+            github::edit_pr_body(repo, number, &body_path)?;
         }
         number
-    } else if let Some(existing) = github::find_open_pr_for_issue(&run.repo, run.issue)? {
+    } else if let Some(existing) = github::find_open_pr_for_issue(repo, run.issue)? {
         if existing.head_branch != run.branch {
             let question = Question {
                 summary:
@@ -719,6 +722,7 @@ fn handle_pr_phase(
                 ctx,
                 store,
                 log,
+                repo,
                 run,
                 &format!(
                     "an open PR #{} exists on branch '{}'",
@@ -729,18 +733,12 @@ fn handle_pr_phase(
             return Ok(());
         }
         if existing.body.trim() != body.trim() {
-            github::edit_pr_body(&run.repo, existing.number, &body_path)?;
+            github::edit_pr_body(repo, existing.number, &body_path)?;
         }
         store.set_run_pr_number(run.id, existing.number)?;
         existing.number
     } else {
-        let number = github::create_pr(
-            &run.repo,
-            &repo.base_branch,
-            &run.branch,
-            &title,
-            &body_path,
-        )?;
+        let number = github::create_pr(repo, &repo.base_branch, &run.branch, &title, &body_path)?;
         store.set_run_pr_number(run.id, number)?;
         number
     };
@@ -759,7 +757,7 @@ fn handle_review_phase(
     tracker: &mut ReviewRoundTracker,
 ) -> Result<bool, LumenError> {
     log.phase(PHASE_REVIEW);
-    let details = github::issue_details(&run.repo, run.issue)?;
+    let details = github::issue_details(repo, run.issue)?;
     let worktree = ctx.worktree_path(&run.repo, run.issue, run.id)?;
     let head = git::head_sha(&worktree)?;
     store.set_run_head_sha(run.id, &head)?;
@@ -803,6 +801,7 @@ fn handle_review_phase(
                     ctx,
                     store,
                     log,
+                    repo,
                     &run,
                     &block.reason,
                     &block.to_agent_question(),
@@ -825,12 +824,12 @@ fn handle_review_phase(
     let _ = pr_number;
     match turn.verdict.verdict {
         Verdict::Pass => {
-            review::post_or_update_summary(ctx, &run.repo, pr_number, &summary)?;
+            review::post_or_update_summary(ctx, repo, pr_number, &summary)?;
             store.set_run_phase(run.id, PHASE_MERGE)?;
             Ok(true)
         }
         Verdict::HumanQuestion => {
-            review::post_or_update_summary(ctx, &run.repo, pr_number, &summary)?;
+            review::post_or_update_summary(ctx, repo, pr_number, &summary)?;
             let question = turn
                 .verdict
                 .question
@@ -846,6 +845,7 @@ fn handle_review_phase(
                 ctx,
                 store,
                 log,
+                repo,
                 &run,
                 "reviewer needs a human decision",
                 &question,
@@ -855,7 +855,7 @@ fn handle_review_phase(
         Verdict::Findings => {
             if let Err(block) = tracker.begin_fix_round(&turn.verdict.findings) {
                 let q = block.to_agent_question();
-                block_flow(ctx, store, log, &run, &block.reason, &q)?;
+                block_flow(ctx, store, log, repo, &run, &block.reason, &q)?;
                 return Ok(false);
             }
             let fix_config = AgentSessionConfig {
@@ -877,7 +877,7 @@ fn handle_review_phase(
             )?;
             match result {
                 AgentResult::Blocked { reason, question } => {
-                    block_flow(ctx, store, log, &run, &reason, &question)?;
+                    block_flow(ctx, store, log, repo, &run, &reason, &question)?;
                     return Ok(false);
                 }
                 AgentResult::NeedsSplit {
@@ -899,6 +899,7 @@ fn handle_review_phase(
                         ctx,
                         store,
                         log,
+                        repo,
                         &run,
                         &format!("needs split: {reason}"),
                         &question,
@@ -929,6 +930,7 @@ fn handle_review_phase(
                     ctx,
                     store,
                     log,
+                    repo,
                     &run,
                     "the fix session produced no new commits",
                     &question,
@@ -936,19 +938,19 @@ fn handle_review_phase(
                 return Ok(false);
             }
             store.set_run_head_sha(run.id, &new_head)?;
-            git::push_branch(&worktree, &run.branch)?;
+            git::push_branch(&worktree, &run.branch, repo)?;
             let body_outcome = prepare_pr_body(ctx, store, repo, &run, &details, log, &worktree)?;
             let body = match body_outcome {
                 pr_body::BodyCheckOutcome::Accepted(body) => body,
                 pr_body::BodyCheckOutcome::Blocked { reason, question } => {
-                    block_flow(ctx, store, log, &run, &reason, &question)?;
+                    block_flow(ctx, store, log, repo, &run, &reason, &question)?;
                     return Ok(false);
                 }
             };
             let body_path = ctx.run_dir(run.id).join("pr-body.md");
             fs::write(&body_path, &body)
                 .map_err(|e| LumenError::Runtime(format!("could not write pr-body.md: {e}")))?;
-            github::edit_pr_body(&run.repo, pr_number, &body_path)?;
+            github::edit_pr_body(repo, pr_number, &body_path)?;
             store.clear_run_session_id(run.id)?;
             store.set_run_phase(run.id, PHASE_REVIEW)?;
             Ok(true)
@@ -980,7 +982,7 @@ fn finish_gate_fix(
     findings: Vec<Finding>,
 ) -> Result<MergeStep, LumenError> {
     let worktree = ctx.worktree_path(&run.repo, run.issue, run.id)?;
-    let details = github::issue_details(&run.repo, run.issue)?;
+    let details = github::issue_details(repo, run.issue)?;
     let base = run
         .base_sha
         .clone()
@@ -1018,7 +1020,7 @@ fn finish_gate_fix(
     )?;
     match result {
         AgentResult::Blocked { reason, question } => {
-            block_flow(ctx, store, log, run, &reason, &question)?;
+            block_flow(ctx, store, log, repo, run, &reason, &question)?;
             return Ok(MergeStep::Done);
         }
         AgentResult::NeedsSplit {
@@ -1040,6 +1042,7 @@ fn finish_gate_fix(
                 ctx,
                 store,
                 log,
+                repo,
                 run,
                 &format!("needs split: {reason}"),
                 &question,
@@ -1055,14 +1058,14 @@ fn finish_gate_fix(
     }
     let new_head = git::head_sha(&worktree)?;
     store.set_run_head_sha(run.id, &new_head)?;
-    git::push_branch(&worktree, &run.branch)?;
+    git::push_branch(&worktree, &run.branch, repo)?;
     let mut fresh_run = run.clone();
     fresh_run.head_sha = Some(new_head.clone());
     let body_outcome = prepare_pr_body(ctx, store, repo, &fresh_run, &details, log, &worktree)?;
     let body = match body_outcome {
         pr_body::BodyCheckOutcome::Accepted(body) => body,
         pr_body::BodyCheckOutcome::Blocked { reason, question } => {
-            block_flow(ctx, store, log, &fresh_run, &reason, &question)?;
+            block_flow(ctx, store, log, repo, &fresh_run, &reason, &question)?;
             return Ok(MergeStep::Done);
         }
     };
@@ -1070,7 +1073,7 @@ fn finish_gate_fix(
     fs::write(&body_path, &body)
         .map_err(|e| LumenError::Runtime(format!("could not write pr-body.md: {e}")))?;
     if let Some(pr_number) = run.pr_number {
-        github::edit_pr_body(&run.repo, pr_number, &body_path)?;
+        github::edit_pr_body(repo, pr_number, &body_path)?;
     }
     store.clear_run_session_id(run.id)?;
     store.set_run_phase(run.id, PHASE_REVIEW)?;
@@ -1094,7 +1097,7 @@ fn handle_merge_phase(
     let pr_number = run
         .pr_number
         .ok_or_else(|| LumenError::Runtime("run has no PR number in merge phase".to_string()))?;
-    let pr = match merge::check_merge_gate(&run.repo, run, log)? {
+    let pr = match merge::check_merge_gate(repo, run, log)? {
         merge::GateDecision::Ready { pr } => pr,
         merge::GateDecision::AlreadyMerged { pr } => {
             let merge_commit = pr.merge_commit.clone().ok_or_else(|| {
@@ -1107,7 +1110,7 @@ fn handle_merge_phase(
             return Ok(MergeStep::Done);
         }
         merge::GateDecision::Blocked { reason, question } => {
-            block_flow(ctx, store, log, run, &reason, &question)?;
+            block_flow(ctx, store, log, repo, run, &reason, &question)?;
             return Ok(MergeStep::Done);
         }
         merge::GateDecision::ReviewRequired { .. } => {
@@ -1120,21 +1123,21 @@ fn handle_merge_phase(
     match merge::update_branch_from_base(ctx, log, store, run, repo, &worktree, &run.branch)? {
         merge::BranchUpdateOutcome::UpToDate => {}
         merge::BranchUpdateOutcome::Rebased { .. } => {
-            let details = github::issue_details(&run.repo, run.issue)?;
+            let details = github::issue_details(repo, run.issue)?;
             let mut fresh = run.clone();
             fresh.head_sha = store.get_run(run.id)?.and_then(|r| r.head_sha);
             let body_outcome = prepare_pr_body(ctx, store, repo, &fresh, &details, log, &worktree)?;
             let body = match body_outcome {
                 pr_body::BodyCheckOutcome::Accepted(body) => body,
                 pr_body::BodyCheckOutcome::Blocked { reason, question } => {
-                    block_flow(ctx, store, log, &fresh, &reason, &question)?;
+                    block_flow(ctx, store, log, repo, &fresh, &reason, &question)?;
                     return Ok(MergeStep::Done);
                 }
             };
             let body_path = ctx.run_dir(run.id).join("pr-body.md");
             fs::write(&body_path, &body)
                 .map_err(|e| LumenError::Runtime(format!("could not write pr-body.md: {e}")))?;
-            github::edit_pr_body(&run.repo, pr_number, &body_path)?;
+            github::edit_pr_body(repo, pr_number, &body_path)?;
             store.clear_run_session_id(run.id)?;
             store.set_run_phase(run.id, PHASE_REVIEW)?;
             return Ok(MergeStep::ReviewAgain);
@@ -1146,14 +1149,14 @@ fn handle_merge_phase(
             );
             if let Err(block) = tracker.begin_fix_round(&[finding.clone()]) {
                 let q = block.to_agent_question();
-                block_flow(ctx, store, log, run, &block.reason, &q)?;
+                block_flow(ctx, store, log, repo, run, &block.reason, &q)?;
                 return Ok(MergeStep::Done);
             }
             return finish_gate_fix(ctx, store, repo, run, log, vec![finding]);
         }
     }
     let deadline = now_unix() + CHILD_TIMEOUT_SECS as i64;
-    match merge::wait_for_pr_checks(log, &run.repo, pr_number, deadline)? {
+    match merge::wait_for_pr_checks(log, repo, pr_number, deadline)? {
         merge::PrCheckOutcome::Passed => {}
         merge::PrCheckOutcome::Failed { checks } => {
             let keys: Vec<String> = checks.iter().map(|c| c.name.clone()).collect();
@@ -1172,6 +1175,7 @@ fn handle_merge_phase(
                     ctx,
                     store,
                     log,
+                    repo,
                     run,
                     &format!("PR checks failed twice: {}", keys.join(", ")),
                     &question,
@@ -1192,7 +1196,7 @@ fn handle_merge_phase(
             let finding = synthetic_finding(note, "Fix the failing PR checks".to_string());
             if let Err(block) = tracker.begin_fix_round(&[finding.clone()]) {
                 let q = block.to_agent_question();
-                block_flow(ctx, store, log, run, &block.reason, &q)?;
+                block_flow(ctx, store, log, repo, run, &block.reason, &q)?;
                 return Ok(MergeStep::Done);
             }
             return finish_gate_fix(ctx, store, repo, run, log, vec![finding]);
@@ -1214,6 +1218,7 @@ fn handle_merge_phase(
                 ctx,
                 store,
                 log,
+                repo,
                 run,
                 &format!("PR checks timed out: {}", keys.join(", ")),
                 &question,
@@ -1244,6 +1249,7 @@ fn handle_merge_phase(
                     ctx,
                     store,
                     log,
+                    repo,
                     run,
                     &format!("merged-tree check failed twice: {command}"),
                     &question,
@@ -1256,7 +1262,7 @@ fn handle_merge_phase(
             let finding = synthetic_finding(note, "Fix the failure on the merged tree".to_string());
             if let Err(block) = tracker.begin_fix_round(&[finding.clone()]) {
                 let q = block.to_agent_question();
-                block_flow(ctx, store, log, run, &block.reason, &q)?;
+                block_flow(ctx, store, log, repo, run, &block.reason, &q)?;
                 return Ok(MergeStep::Done);
             }
             return finish_gate_fix(ctx, store, repo, run, log, vec![finding]);
@@ -1266,11 +1272,11 @@ fn handle_merge_phase(
     if risk.blocked {
         return Ok(MergeStep::Done);
     }
-    let merge_commit = merge::squash_merge(log, &run.repo, pr_number)?;
+    let merge_commit = merge::squash_merge(log, repo, pr_number)?;
     let watch = merge::post_merge_watch(
         ctx,
         log,
-        &run.repo,
+        repo,
         pr_number,
         &pr.url,
         &merge_commit,
@@ -1322,8 +1328,8 @@ fn run_issue_inner(
     // Claim phase.
     if run.phase == PHASE_CLAIM {
         log.phase(PHASE_CLAIM);
-        git::ensure_clone(ctx, &run.repo)?;
-        git::fetch_origin(ctx, &run.repo)?;
+        git::ensure_clone(ctx, repo)?;
+        git::fetch_origin(ctx, repo)?;
         store.set_run_phase(run.id, PHASE_PREPARE)?;
         run.phase = PHASE_PREPARE.to_string();
     }
@@ -1331,7 +1337,7 @@ fn run_issue_inner(
     // Prepare phase.
     if run.phase == PHASE_PREPARE {
         log.phase(PHASE_PREPARE);
-        let details = github::issue_details(&run.repo, run.issue)?;
+        let details = github::issue_details(repo, run.issue)?;
         let missing = missing_contract_sections(&details.body);
         if !missing.is_empty() {
             let reason = format!(
@@ -1346,7 +1352,7 @@ fn run_issue_inner(
                 options: vec!["I will update the issue".to_string(), "Cancel".to_string()],
                 recommended: 0,
             };
-            block_flow(ctx, store, log, &run, &reason, &question)?;
+            block_flow(ctx, store, log, repo, &run, &reason, &question)?;
             return Ok(());
         }
         let clone = ctx.repo_dir(&run.repo)?;
@@ -1361,7 +1367,7 @@ fn run_issue_inner(
     // Implement phase.
     if run.phase == PHASE_IMPLEMENT {
         log.phase(PHASE_IMPLEMENT);
-        let details = github::issue_details(&run.repo, run.issue)?;
+        let details = github::issue_details(repo, run.issue)?;
         let workdir = ctx.worktree_path(&run.repo, run.issue, run.id)?;
         if !workdir.exists() {
             if git::branch_exists(ctx, &run.repo, &run.branch)? {
@@ -1405,7 +1411,7 @@ fn run_issue_inner(
             AgentResult::Blocked { reason, question } => {
                 let _ = session.shutdown();
                 relay.close();
-                block_flow(ctx, store, log, &run, &reason, &question)?;
+                block_flow(ctx, store, log, repo, &run, &reason, &question)?;
                 return Ok(());
             }
             AgentResult::NeedsSplit {
@@ -1426,7 +1432,7 @@ fn run_issue_inner(
                     ],
                     recommended: 0,
                 };
-                block_flow(ctx, store, log, &run, &block_reason, &question)?;
+                block_flow(ctx, store, log, repo, &run, &block_reason, &question)?;
                 return Ok(());
             }
             AgentResult::Done { .. } => {}

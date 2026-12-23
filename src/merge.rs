@@ -807,7 +807,7 @@ fn latest_review_summary(comments: &[IssueComment]) -> Option<ReviewSummary> {
     latest
 }
 
-pub fn check_merge_gate(repo: &str, run: &Run, log: &RunLog) -> Result<GateDecision, LumenError> {
+pub fn check_merge_gate(repo: &Repo, run: &Run, log: &RunLog) -> Result<GateDecision, LumenError> {
     let pr_number = run
         .pr_number
         .ok_or_else(|| LumenError::Runtime(format!("run {} has no pull request number", run.id)))?;
@@ -948,7 +948,7 @@ pub fn update_branch_from_base(
     worktree: &Path,
     branch: &str,
 ) -> Result<BranchUpdateOutcome, LumenError> {
-    git::fetch_origin(ctx, &repo.name)?;
+    git::fetch_origin(ctx, repo)?;
     let base_ref = format!("origin/{}", repo.base_branch);
     let clone = ctx.repo_dir(&repo.name)?;
     if rebase_in_progress(worktree)? {
@@ -998,7 +998,7 @@ pub fn update_branch_from_base(
     log.log(&format!(
         "force-pushing rebased branch '{branch}' at {new_head}"
     ));
-    git::push_force_with_lease(worktree, branch)?;
+    git::push_force_with_lease(worktree, branch, repo)?;
     Ok(BranchUpdateOutcome::Rebased {
         head_sha: new_head,
         base_sha,
@@ -1134,7 +1134,7 @@ fn pr_check_pending(check: &github::PrCheck) -> bool {
 
 pub fn wait_for_pr_checks(
     log: &RunLog,
-    repo: &str,
+    repo: &Repo,
     pr_number: i64,
     deadline: i64,
 ) -> Result<PrCheckOutcome, LumenError> {
@@ -1150,7 +1150,7 @@ pub fn wait_for_pr_checks(
 
 fn wait_for_pr_checks_with(
     log: &RunLog,
-    repo: &str,
+    repo: &Repo,
     pr_number: i64,
     poll_secs: u64,
     retry_sleep_secs: u64,
@@ -1314,7 +1314,7 @@ fn commit_check_state(check: &github::CommitCheckRun) -> BaseCheckState {
 
 pub fn watch_base_checks(
     log: &RunLog,
-    repo: &str,
+    repo: &Repo,
     merge_commit: &str,
     deadline: i64,
 ) -> Result<BaseWatchOutcome, LumenError> {
@@ -1330,7 +1330,7 @@ pub fn watch_base_checks(
 
 fn watch_base_checks_with(
     log: &RunLog,
-    repo: &str,
+    repo: &Repo,
     merge_commit: &str,
     poll_secs: u64,
     retry_sleep_secs: u64,
@@ -1501,7 +1501,7 @@ fn base_failure_issue_body(
 
 pub fn open_base_failure_issue(
     log: &RunLog,
-    repo: &str,
+    repo: &Repo,
     pr_number: i64,
     pr_url: &str,
     merge_commit: &str,
@@ -1534,7 +1534,7 @@ pub fn open_base_failure_issue(
                 "--json".to_string(),
                 "number,title,body".to_string(),
                 "--repo".to_string(),
-                repo.to_string(),
+                repo.name.clone(),
             ],
             stdout: out.stdout,
             stderr: out.stderr,
@@ -1549,7 +1549,10 @@ pub fn open_base_failure_issue(
     {
         let found = CreatedIssue {
             number: existing.number,
-            url: format!("https://github.com/{repo}/issues/{}", existing.number),
+            url: format!(
+                "https://github.com/{}/issues/{}",
+                repo.name, existing.number
+            ),
         };
         log.log(&format!(
             "reusing follow-up issue #{} for merge commit {merge_commit}",
@@ -1578,7 +1581,7 @@ pub struct PostMergeOutcome {
 pub fn post_merge_watch(
     ctx: &Ctx,
     log: &RunLog,
-    repo: &str,
+    repo: &Repo,
     pr_number: i64,
     pr_url: &str,
     merge_commit: &str,
@@ -1595,7 +1598,7 @@ pub fn post_merge_watch(
             log.log(&format!(
                 "base branch CI failed after merging PR #{pr_number} ({merge_commit}); pausing queue"
             ));
-            pause_queue(ctx, log, repo, pr_number, merge_commit, &checks)?;
+            pause_queue(ctx, log, &repo.name, pr_number, merge_commit, &checks)?;
             let follow_up = open_base_failure_issue(
                 log,
                 repo,
@@ -1615,7 +1618,7 @@ pub fn post_merge_watch(
     }
 }
 
-pub fn squash_merge(log: &RunLog, repo: &str, pr_number: i64) -> Result<String, LumenError> {
+pub fn squash_merge(log: &RunLog, repo: &Repo, pr_number: i64) -> Result<String, LumenError> {
     github::merge_pr_squash(repo, pr_number, true)?;
     log.log(&format!("squash merged PR #{pr_number}"));
     let pr = github::view_pr(repo, pr_number)?;
@@ -1698,7 +1701,7 @@ fn with_risk_section(body: &str, reasons: &[String]) -> String {
 
 fn update_review_comment_with_risk(
     log: &RunLog,
-    repo: &str,
+    repo: &Repo,
     run: &Run,
     pr_number: i64,
     reasons: &[String],
@@ -1743,7 +1746,7 @@ fn block_for_human_review(
     let remove = label_removals_present(issue_labels, &remove_candidates);
     let remove_refs: Vec<&str> = remove.iter().map(String::as_str).collect();
     let add = [config::LABEL_HUMAN_REVIEW, config::LABEL_BLOCKED];
-    github::edit_issue_labels(&repo.name, run.issue, &add, &remove_refs)?;
+    github::edit_issue_labels(repo, run.issue, &add, &remove_refs)?;
     log.log(&format!(
         "set labels {} and removed {} on issue #{}",
         add.join(", "),
@@ -1751,7 +1754,7 @@ fn block_for_human_review(
         run.issue
     ));
     if let Some(pr_number) = run.pr_number {
-        update_review_comment_with_risk(log, &repo.name, run, pr_number, &decision.reasons)?;
+        update_review_comment_with_risk(log, repo, run, pr_number, &decision.reasons)?;
     }
     store.block_run(run.id, &reasons)?;
     log.log(&format!(
@@ -1786,7 +1789,7 @@ pub fn risk_gate_for_run(
         ))
     })?;
     let high_risk_paths = parse_string_list(repo.high_risk_paths.as_deref(), "high_risk_paths")?;
-    let details = github::issue_details(&repo.name, run.issue)?;
+    let details = github::issue_details(&repo, run.issue)?;
     let report = classify_diff(
         ctx,
         &repo.name,
@@ -1832,7 +1835,12 @@ fn has_final_marker(body: &str) -> bool {
             .any(|line| line.contains("<!-- lumen:run=") && line.contains(":final -->"))
 }
 
-fn remove_worktree_and_branches(ctx: &Ctx, log: &RunLog, run: &Run) -> Result<(), LumenError> {
+fn remove_worktree_and_branches(
+    ctx: &Ctx,
+    log: &RunLog,
+    repo: &Repo,
+    run: &Run,
+) -> Result<(), LumenError> {
     let clone = ctx.repo_dir(&run.repo)?;
     if !clone.exists() {
         return Ok(());
@@ -1843,7 +1851,7 @@ fn remove_worktree_and_branches(ctx: &Ctx, log: &RunLog, run: &Run) -> Result<()
         git::delete_local_branch(ctx, &run.repo, &run.branch)?;
         log.log(&format!("deleted local branch '{}'", run.branch));
     }
-    git::delete_remote_branch(ctx, &run.repo, &run.branch)?;
+    git::delete_remote_branch(ctx, repo, &run.branch)?;
     log.log(&format!("deleted remote branch '{}'", run.branch));
     Ok(())
 }
@@ -1851,21 +1859,21 @@ fn remove_worktree_and_branches(ctx: &Ctx, log: &RunLog, run: &Run) -> Result<()
 fn confirm_remote_branch_deleted(
     ctx: &Ctx,
     log: &RunLog,
-    repo: &str,
+    repo: &Repo,
     branch: &str,
 ) -> Result<(), LumenError> {
-    let clone = ctx.repo_dir(repo)?;
+    let clone = ctx.repo_dir(&repo.name)?;
     if !clone.exists() {
         return Ok(());
     }
-    if !git::list_remote_lumen_branches(ctx, repo)?
+    if !git::list_remote_lumen_branches(ctx, &repo.name)?
         .iter()
         .any(|name| name == branch)
     {
         return Ok(());
     }
     git::fetch_origin(ctx, repo)?;
-    if git::list_remote_lumen_branches(ctx, repo)?
+    if !git::list_remote_lumen_branches(ctx, &repo.name)?
         .iter()
         .any(|name| name == branch)
     {
@@ -1937,8 +1945,11 @@ fn run_keep_sets(
 }
 
 pub fn prune_repo(ctx: &Ctx, log: &RunLog, store: &Store, repo: &str) -> Result<(), LumenError> {
+    let repo_cfg = store
+        .get_repo(repo)?
+        .ok_or_else(|| LumenError::NotFound(format!("repository '{repo}' not found")))?;
     let (keep_worktrees, keep_branches) = run_keep_sets(ctx, store, repo)?;
-    git::prune_stale(ctx, repo, &keep_worktrees, &keep_branches)?;
+    git::prune_stale(ctx, &repo_cfg, &keep_worktrees, &keep_branches)?;
     log.log(&format!("pruned stale worktrees and branches for {repo}"));
     Ok(())
 }
@@ -1958,7 +1969,7 @@ pub fn closeout(
     let repo = store
         .get_repo(&run.repo)?
         .ok_or_else(|| LumenError::NotFound(format!("repository '{}' not found", run.repo)))?;
-    let details = github::issue_details(&run.repo, run.issue)?;
+    let details = github::issue_details(&repo, run.issue)?;
     let candidates = [
         repo.ready_label.as_str(),
         config::LABEL_READY,
@@ -1968,29 +1979,29 @@ pub fn closeout(
     let remove = label_removals_present(&details.labels, &candidates);
     if !remove.is_empty() {
         let remove_refs: Vec<&str> = remove.iter().map(String::as_str).collect();
-        github::edit_issue_labels(&run.repo, run.issue, &[], &remove_refs)?;
+        github::edit_issue_labels(&repo, run.issue, &[], &remove_refs)?;
         log.log(&format!(
             "removed labels {} from issue #{}",
             remove.join(", "),
             run.issue
         ));
     }
-    let comments = github::list_comments(&run.repo, run.issue)?;
+    let comments = github::list_comments(&repo, run.issue)?;
     let body = final_comment_body(run.id, pr_url, merge_commit, follow_up);
     if let Some(existing) = comments.iter().rev().find(|c| has_final_marker(&c.body)) {
-        github::update_comment(&run.repo, &existing.id, &body)?;
+        github::update_comment(&repo, &existing.id, &body)?;
         log.log(&format!(
             "updated final comment {} on issue #{}",
             existing.id, run.issue
         ));
     } else {
-        github::create_comment(&run.repo, run.issue, &body)?;
+        github::create_comment(&repo, run.issue, &body)?;
         log.log(&format!("posted final comment on issue #{}", run.issue));
     }
     let clone = ctx.repo_dir(&run.repo)?;
     if clone.exists() {
-        remove_worktree_and_branches(ctx, log, &run)?;
-        confirm_remote_branch_deleted(ctx, log, &run.repo, &run.branch)?;
+        remove_worktree_and_branches(ctx, log, &repo, &run)?;
+        confirm_remote_branch_deleted(ctx, log, &repo, &run.branch)?;
     }
     prune_repo(ctx, log, store, &run.repo)?;
     let socket = ctx.socket_path(run.id);
@@ -2022,6 +2033,9 @@ pub fn cleanup_blocked_run(
     store: &Store,
     run: &Run,
 ) -> Result<(), LumenError> {
+    let repo_cfg = store
+        .get_repo(&run.repo)?
+        .ok_or_else(|| LumenError::NotFound(format!("repository '{}' not found", run.repo)))?;
     if let Some(pr_number) = run.pr_number {
         log.log(&format!(
             "blocked run {} has PR #{pr_number}; keeping branch '{}' and worktree",
@@ -2032,8 +2046,8 @@ pub fn cleanup_blocked_run(
     }
     let clone = ctx.repo_dir(&run.repo)?;
     if clone.exists() {
-        remove_worktree_and_branches(ctx, log, run)?;
-        confirm_remote_branch_deleted(ctx, log, &run.repo, &run.branch)?;
+        remove_worktree_and_branches(ctx, log, &repo_cfg, run)?;
+        confirm_remote_branch_deleted(ctx, log, &repo_cfg, &run.branch)?;
     }
     prune_repo(ctx, log, store, &run.repo)?;
     log.log(&format!(
@@ -2047,7 +2061,7 @@ pub fn cleanup_blocked_run(
 mod tests {
     use super::*;
     use crate::store::{NewRepo, Store};
-    use crate::test_support::PATH_LOCK;
+    use crate::test_support::{test_repo, PATH_LOCK};
     use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -2873,14 +2887,16 @@ mod tests {
         {
             let fake = FakeGh::new(&body);
             let outcome =
-                watch_base_checks_with(&log, "o/r", "merge123", 0, 0, unix_now() + 5).unwrap();
+                watch_base_checks_with(&log, &test_repo("o/r"), "merge123", 0, 0, unix_now() + 5)
+                    .unwrap();
             assert_eq!(outcome, BaseWatchOutcome::Passed);
             assert_eq!(fake.count("check-runs"), 3);
         }
         {
             let fake = FakeGh::new("echo network >&2\nexit 1\n");
             let err =
-                watch_base_checks_with(&log, "o/r", "merge123", 0, 0, unix_now() + 5).unwrap_err();
+                watch_base_checks_with(&log, &test_repo("o/r"), "merge123", 0, 0, unix_now() + 5)
+                    .unwrap_err();
             assert!(matches!(err, LumenError::CommandFailed { .. }));
             assert_eq!(
                 fake.count("check-runs"),
@@ -2910,7 +2926,8 @@ mod tests {
         );
         {
             let fake = FakeGh::new(&body);
-            let outcome = wait_for_pr_checks_with(&log, "o/r", 42, 0, 0, unix_now() + 5).unwrap();
+            let outcome =
+                wait_for_pr_checks_with(&log, &test_repo("o/r"), 42, 0, 0, unix_now() + 5).unwrap();
             assert_eq!(outcome, PrCheckOutcome::Passed);
             assert_eq!(fake.count("pr checks 42"), 2);
         }
@@ -2922,7 +2939,8 @@ mod tests {
         );
         {
             let fake = FakeGh::new(&failure_body);
-            let outcome = wait_for_pr_checks_with(&log, "o/r", 42, 0, 0, unix_now() + 5).unwrap();
+            let outcome =
+                wait_for_pr_checks_with(&log, &test_repo("o/r"), 42, 0, 0, unix_now() + 5).unwrap();
             assert_eq!(
                 outcome,
                 PrCheckOutcome::Failed {
@@ -2937,7 +2955,8 @@ mod tests {
         let pending_body = format!("{}\nexit 8\n", pending);
         {
             let fake = FakeGh::new(&pending_body);
-            let outcome = wait_for_pr_checks_with(&log, "o/r", 42, 0, 0, unix_now()).unwrap();
+            let outcome =
+                wait_for_pr_checks_with(&log, &test_repo("o/r"), 42, 0, 0, unix_now()).unwrap();
             assert_eq!(
                 outcome,
                 PrCheckOutcome::TimedOut {
@@ -2966,13 +2985,15 @@ mod tests {
         );
         {
             let fake = FakeGh::new(&body);
-            let outcome = wait_for_pr_checks_with(&log, "o/r", 42, 0, 0, unix_now() + 5).unwrap();
+            let outcome =
+                wait_for_pr_checks_with(&log, &test_repo("o/r"), 42, 0, 0, unix_now() + 5).unwrap();
             assert_eq!(outcome, PrCheckOutcome::Passed);
             assert_eq!(fake.count("pr checks 42"), 3);
         }
         {
             let fake = FakeGh::new("echo network >&2\nexit 1\n");
-            let err = wait_for_pr_checks_with(&log, "o/r", 42, 0, 0, unix_now() + 5).unwrap_err();
+            let err = wait_for_pr_checks_with(&log, &test_repo("o/r"), 42, 0, 0, unix_now() + 5)
+                .unwrap_err();
             assert!(matches!(err, LumenError::CommandFailed { .. }));
             assert_eq!(
                 fake.count("pr checks 42"),
@@ -3108,7 +3129,7 @@ mod tests {
                     )),
                 ),
             ]));
-            let decision = check_merge_gate("o/r", &run, &log).unwrap();
+            let decision = check_merge_gate(&test_repo("o/r"), &run, &log).unwrap();
             assert!(
                 matches!(decision, GateDecision::Ready { .. }),
                 "{decision:?}"
@@ -3120,7 +3141,7 @@ mod tests {
                 "pr view",
                 json_out(&pr_view_json("OPEN", "other", None)),
             )]));
-            let decision = check_merge_gate("o/r", &run, &log).unwrap();
+            let decision = check_merge_gate(&test_repo("o/r"), &run, &log).unwrap();
             match decision {
                 GateDecision::Blocked { reason, question } => {
                     assert!(reason.contains("does not match"));
@@ -3146,7 +3167,7 @@ mod tests {
                     json_out("[]"),
                 ),
             ]));
-            let decision = check_merge_gate("o/r", &run, &log).unwrap();
+            let decision = check_merge_gate(&test_repo("o/r"), &run, &log).unwrap();
             assert!(
                 matches!(decision, GateDecision::ReviewRequired { ref reason } if reason.contains("no review summary")),
                 "{decision:?}"
@@ -3165,7 +3186,7 @@ mod tests {
                     )),
                 ),
             ]));
-            let decision = check_merge_gate("o/r", &run, &log).unwrap();
+            let decision = check_merge_gate(&test_repo("o/r"), &run, &log).unwrap();
             assert!(matches!(decision, GateDecision::ReviewRequired { .. }));
         }
         {
@@ -3173,7 +3194,7 @@ mod tests {
                 "pr view",
                 json_out(&pr_view_json("MERGED", "head1", Some("merge-sha"))),
             )]));
-            let decision = check_merge_gate("o/r", &run, &log).unwrap();
+            let decision = check_merge_gate(&test_repo("o/r"), &run, &log).unwrap();
             match decision {
                 GateDecision::AlreadyMerged { pr } => {
                     assert_eq!(pr.merge_commit.as_deref(), Some("merge-sha"));
@@ -3331,7 +3352,7 @@ mod tests {
             json_out(&pr_view_json("OPEN", "head1", None))
         );
         let fake = FakeGh::new(&script);
-        let merge_sha = squash_merge(&log, "o/r", 42).unwrap();
+        let merge_sha = squash_merge(&log, &test_repo("o/r"), 42).unwrap();
         assert_eq!(merge_sha, "merge-sha");
         assert_eq!(
             fake.count("pr merge 42 --squash --delete-branch --repo o/r"),
@@ -3377,7 +3398,7 @@ mod tests {
         let outcome = post_merge_watch(
             &ctx,
             &log,
-            "o/r",
+            &test_repo("o/r"),
             42,
             "https://github.com/o/r/pull/42",
             "merge123",
@@ -3416,7 +3437,7 @@ mod tests {
         assert_eq!(fake.count("issue edit"), 0);
         let again = open_base_failure_issue(
             &log,
-            "o/r",
+            &test_repo("o/r"),
             42,
             "https://github.com/o/r/pull/42",
             "merge123",
@@ -3478,7 +3499,7 @@ mod tests {
             let outcome = post_merge_watch(
                 &ctx,
                 &log,
-                "o/r",
+                &test_repo("o/r"),
                 42,
                 "https://github.com/o/r/pull/42",
                 "merge123",
@@ -3501,7 +3522,7 @@ mod tests {
         let outcome = post_merge_watch(
             &clean_ctx,
             &log,
-            "o/r",
+            &test_repo("o/r"),
             43,
             "https://github.com/o/r/pull/43",
             "merge456",
@@ -3745,7 +3766,7 @@ mod tests {
             store.set_run_pr_number(run_id, pr_number).unwrap();
             let merged = run_merged_tree_checks(&ctx, &log, &repo, i, &branch, 30).unwrap();
             assert_eq!(merged, MergedTreeOutcome::Passed);
-            let merge_sha = squash_merge(&log, "o/r", pr_number).unwrap();
+            let merge_sha = squash_merge(&log, &test_repo("o/r"), pr_number).unwrap();
             assert_eq!(merge_sha, "merge-sha");
             closeout(
                 &ctx,

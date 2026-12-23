@@ -107,7 +107,7 @@ fn prune_stale_work(ctx: &Ctx, store: &Store, repos: &[Repo]) -> Result<(), Lume
         }
     }
     for repo in repos {
-        git::prune_stale(ctx, &repo.name, &keep_paths, &keep_branches)?;
+        git::prune_stale(ctx, repo, &keep_paths, &keep_branches)?;
     }
     Ok(())
 }
@@ -163,7 +163,7 @@ fn claim_ready_issues(
 ) -> Result<(), LumenError> {
     let mut candidates = Vec::new();
     for repo in repos {
-        for issue in github::list_ready_issues(&repo.name, &repo.ready_label)? {
+        for issue in github::list_ready_issues(&repo, &repo.ready_label)? {
             candidates.push(Candidate {
                 repo: repo.clone(),
                 issue,
@@ -229,7 +229,7 @@ fn claim_ready_issues(
         };
         let remove_labels = [repo.ready_label.as_str(), LABEL_BLOCKED];
         if let Err(err) =
-            edit_labels_with_retry(&repo.name, issue.number, &[LABEL_WORKING], &remove_labels)
+            edit_labels_with_retry(&repo, issue.number, &[LABEL_WORKING], &remove_labels)
         {
             eprintln!(
                 "label swap failed for {}#{}: {err}",
@@ -273,7 +273,7 @@ fn choose_branch(
     issue: &github::ReadyIssue,
 ) -> Result<Option<String>, LumenError> {
     let default_branch = git::branch_name(issue.number, &issue.title);
-    let Some(pr) = github::find_open_pr_for_issue(&repo.name, issue.number)? else {
+    let Some(pr) = github::find_open_pr_for_issue(repo, issue.number)? else {
         return Ok(Some(default_branch));
     };
     let prefix = format!("lumen/issue-{}-", issue.number);
@@ -287,7 +287,7 @@ fn choose_branch(
 }
 
 fn edit_labels_with_retry(
-    repo: &str,
+    repo: &Repo,
     issue: i64,
     add: &[&str],
     remove: &[&str],
@@ -299,7 +299,8 @@ fn edit_labels_with_retry(
             Err(err) if retries < TRANSIENT_RETRIES => {
                 retries += 1;
                 eprintln!(
-                    "label edit for {repo}#{issue} failed; retry {retries}/{TRANSIENT_RETRIES}: {err}"
+                    "label edit for {}#{issue} failed; retry {retries}/{TRANSIENT_RETRIES}: {err}",
+                    repo.name
                 );
                 thread::sleep(LABEL_RETRY_DELAY);
             }

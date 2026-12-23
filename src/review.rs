@@ -15,6 +15,7 @@ use crate::config::{
 use crate::error::LumenError;
 use crate::github::{self, IssueComment, IssueDetails};
 use crate::merge::ScopeReport;
+use crate::store::Repo;
 use crate::store::Store;
 
 pub const INVALID_VERDICT_REASON: &str = "reviewer returned an invalid verdict";
@@ -592,7 +593,7 @@ fn marker_line(payload: &ReviewSummary) -> Result<String, LumenError> {
 
 pub fn post_or_update_summary(
     _ctx: &Ctx,
-    repo: &str,
+    repo: &Repo,
     pr_number: i64,
     payload: &ReviewSummary,
 ) -> Result<(), LumenError> {
@@ -976,7 +977,7 @@ mod tests {
     use crate::github::{IssueComment, IssueDetails};
     use crate::merge::ScopeReport;
     use crate::store::Store;
-    use crate::test_support::PATH_LOCK;
+    use crate::test_support::{test_repo, PATH_LOCK};
     use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -1368,7 +1369,7 @@ mod tests {
             verdict,
             evidence: vec!["cargo test".to_string(), "reviewer: cargo test".to_string()],
         };
-        post_or_update_summary(&ctx, "o/r", 42, &payload).unwrap();
+        post_or_update_summary(&ctx, &test_repo("o/r"), 42, &payload).unwrap();
 
         let calls = fake.calls();
         assert_eq!(calls.len(), 2, "{calls:?}");
@@ -1414,7 +1415,7 @@ mod tests {
             verdict,
             evidence: vec![],
         };
-        let err = post_or_update_summary(&ctx, "o/r", 42, &payload).unwrap_err();
+        let err = post_or_update_summary(&ctx, &test_repo("o/r"), 42, &payload).unwrap_err();
         assert!(
             matches!(err, LumenError::Blocked(ref message) if message == INVALID_VERDICT_REASON)
         );
@@ -1446,8 +1447,8 @@ mod tests {
             verdict: parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap(),
             evidence: vec!["cargo test".to_string()],
         };
-        post_or_update_summary(&ctx, "o/r", 42, &new_payload).unwrap();
-        post_or_update_summary(&ctx, "o/r", 42, &new_payload).unwrap();
+        post_or_update_summary(&ctx, &test_repo("o/r"), 42, &new_payload).unwrap();
+        post_or_update_summary(&ctx, &test_repo("o/r"), 42, &new_payload).unwrap();
 
         let calls = fake.calls();
         assert_eq!(calls.len(), 4, "{calls:?}");
@@ -1476,7 +1477,7 @@ mod tests {
             verdict: parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap(),
             evidence: vec!["cargo test".to_string()],
         };
-        post_or_update_summary(&ctx, "o/r", 42, &resumed_payload).unwrap();
+        post_or_update_summary(&ctx, &test_repo("o/r"), 42, &resumed_payload).unwrap();
         let calls = fake.calls();
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_eq!(calls[1][1], "repos/o/r/issues/comments/77");
@@ -1506,7 +1507,7 @@ mod tests {
             verdict: parse_verdict(r#"{"verdict":"human_question","findings":[],"question":{"summary":"Pick one","options":["A","B"],"recommended":0}}"#).unwrap(),
             evidence: vec![],
         };
-        post_or_update_summary(&ctx, "o/r", 42, &payload).unwrap();
+        post_or_update_summary(&ctx, &test_repo("o/r"), 42, &payload).unwrap();
         let calls = fake.calls();
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_eq!(calls[1][1], "repos/o/r/issues/comments/91");

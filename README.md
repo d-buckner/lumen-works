@@ -4,7 +4,7 @@ Lumen Works is a simple lights-on software factory. It watches GitHub issues wit
 
 ## What Lumen Works Does
 
-Lumen Works runs one synchronous Rust binary on one machine with one GitHub identity. For each `ready` issue it claims the issue, cuts a fresh worktree from the base branch, runs a coding agent, writes the PR body from the real diff and verification result, opens the PR, runs an independent review, merges through a risk gate, and cleans up the worktree and branch. It posts at most one review summary or blocked question and one final result on the issue.
+Lumen Works runs one synchronous Rust binary on one machine with per-repository GitHub credentials. For each `ready` issue it claims the issue, cuts a fresh worktree from the base branch, runs a coding agent, writes the PR body from the real diff and verification result, opens the PR, runs an independent review, merges through a risk gate, and cleans up the worktree and branch. It posts at most one review summary or blocked question and one final result on the issue.
 
 Design rules in plain language:
 
@@ -19,7 +19,7 @@ Design rules in plain language:
 
 - Rust 1.89 or newer.
 - `git`.
-- An authenticated `gh` CLI. For HTTPS git credentials, run `gh auth setup-git`.
+- An authenticated `gh` CLI. For HTTPS git credentials, run `gh auth setup-git`. Use a separate `GH_CONFIG_DIR` per repository when repositories need different credentials.
 - Pi, or the configured `agent_command` binary.
 
 ## Build and Install
@@ -69,6 +69,8 @@ Add a repository:
 ```sh
 lumen repo add owner/name --validate './scripts/validate --tier pr'
 ```
+
+To use a separate GitHub credential for this repository, pass `--gh-config-dir <dir>`. The directory is a standard `gh` CLI config directory with its own token. Lumen passes `GH_CONFIG_DIR=<dir>` to `gh` and `git` for this repository. Without it, Lumen uses the ambient `gh` auth.
 
 `lumen repo add` creates the missing labels `ready`, `working`, `blocked`, and `human-review`. It reads repository instructions and the PR template. It does not write or copy files into the target repository. Copy `docs/issue-template.md` into your repository manually if you want to use it.
 
@@ -158,6 +160,7 @@ None.
 ```sh
 lumen repo add owner/name --validate './scripts/validate --tier pr'
 lumen repo set owner/name max_concurrent 2
+lumen repo set owner/name gh_config_dir /home/user/.config/gh-owner
 lumen config set global_max_concurrent 2
 lumen run
 lumen status [--repo owner/name] [--issue 12]
@@ -170,6 +173,8 @@ lumen cancel 12
 lumen doctor
 lumen mcp
 ```
+
+Use `lumen repo set <owner>/<name> gh_config_dir -` to return a repository to the ambient `gh` auth.
 
 `lumen run` claims eligible issues up to the global and repository limits, spawns one child process per run, and exits. `lumen retry` expires the lease so the next tick resumes the same run. `lumen cancel` stops a run and removes its worktree and `working` label. Add `--json` to read commands for machine-readable output. Exit codes: `0` success, `1` runtime error, `2` usage error, `3` blocked or human action needed, `4` not found or no active run.
 
@@ -227,7 +232,7 @@ lumen status
 journalctl --user -u lumen.service
 ```
 
-The timer runs `lumen run` every minute. The service is `Type=oneshot` and runs the tick under `/usr/bin/timeout 60`. The scheduler `flock` inside `lumen run` prevents overlap between timer ticks and manual runs. There is no long-lived daemon.
+The timer runs `lumen run` every minute. The service is `Type=oneshot` and runs the tick under `/usr/bin/timeout 60`. `KillMode=process` lets the spawned `lumen run-issue` children outlive the tick service. The scheduler `flock` inside `lumen run` prevents overlap between timer ticks and manual runs. There is no long-lived daemon.
 
 ## Pause Sentinel
 
