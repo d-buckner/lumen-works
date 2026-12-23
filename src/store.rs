@@ -1,8 +1,6 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{
-    params, Connection, OptionalExtension, Params, Transaction, TransactionBehavior,
-};
+use rusqlite::{params, Connection, OptionalExtension, Params, Transaction, TransactionBehavior};
 
 use crate::config::{
     ensure_private_dir, parse_repo_name, valid_phases, Ctx, DEFAULT_AGENT_COMMAND,
@@ -425,16 +423,12 @@ impl Store {
     }
 
     pub fn list_active_runs(&self) -> Result<Vec<Run>, LumenError> {
-        let sql = format!(
-            "SELECT {RUN_COLUMNS} FROM runs WHERE {ACTIVE_PREDICATE} ORDER BY id"
-        );
+        let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE {ACTIVE_PREDICATE} ORDER BY id");
         self.query_runs(&sql, ())
     }
 
     pub fn list_runs_for_issue(&self, issue: i64) -> Result<Vec<Run>, LumenError> {
-        let sql = format!(
-            "SELECT {RUN_COLUMNS} FROM runs WHERE issue = ?1 ORDER BY id DESC"
-        );
+        let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE issue = ?1 ORDER BY id DESC");
         self.query_runs(&sql, params![issue])
     }
 
@@ -446,9 +440,7 @@ impl Store {
     }
 
     pub fn active_run_count_for_repo(&self, repo: &str) -> Result<i64, LumenError> {
-        let sql = format!(
-            "SELECT COUNT(*) FROM runs WHERE repo = ?1 AND {ACTIVE_PREDICATE}"
-        );
+        let sql = format!("SELECT COUNT(*) FROM runs WHERE repo = ?1 AND {ACTIVE_PREDICATE}");
         self.conn
             .query_row(&sql, params![repo], |row| row.get(0))
             .map_err(|e| sqlite_error("count active runs", e))
@@ -595,7 +587,9 @@ impl Store {
             .conn
             .execute(sql, params)
             .map_err(|e| sqlite_error("update run", e))?;
-        require_changed(changed, || LumenError::NotFound(format!("run {run_id} not found")))
+        require_changed(changed, || {
+            LumenError::NotFound(format!("run {run_id} not found"))
+        })
     }
 
     fn query_runs<P: Params>(&self, sql: &str, params: P) -> Result<Vec<Run>, LumenError> {
@@ -667,7 +661,13 @@ mod tests {
 
     fn insert_test_run(store: &Store, repo: &str, issue: i64, lease: i64, now: i64) -> i64 {
         store
-            .insert_run(repo, issue, &format!("lumen/issue-{issue}-work"), lease, now)
+            .insert_run(
+                repo,
+                issue,
+                &format!("lumen/issue-{issue}-work"),
+                lease,
+                now,
+            )
             .unwrap()
     }
 
@@ -808,10 +808,7 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(
-            index_rows,
-            vec![("one_active_run".to_string(), true, true)]
-        );
+        assert_eq!(index_rows, vec![("one_active_run".to_string(), true, true)]);
         let index_columns: Vec<String> = conn
             .prepare("PRAGMA index_info(one_active_run)")
             .unwrap()
@@ -848,13 +845,7 @@ mod tests {
     fn unique_active_run_blocks_duplicates_until_done_or_blocked() {
         let (_tmp, _ctx, store) = open_store();
         let first = insert_test_run(&store, "owner/name", 7, 500, 100);
-        let second = store.insert_run(
-            "owner/name",
-            7,
-            "lumen/issue-7-second",
-            500,
-            100,
-        );
+        let second = store.insert_run("owner/name", 7, "lumen/issue-7-second", 500, 100);
         assert!(matches!(second, Err(LumenError::Runtime(_))));
 
         store.finish_run(first).unwrap();
@@ -941,7 +932,10 @@ mod tests {
             vec![other_repo, active_claim]
         );
         assert_eq!(store.list_runs_for_issue(3).unwrap().len(), 1);
-        assert_eq!(store.list_runs_for_issue(4).unwrap()[0].phase, PHASE_BLOCKED);
+        assert_eq!(
+            store.list_runs_for_issue(4).unwrap()[0].phase,
+            PHASE_BLOCKED
+        );
 
         store.finish_run(active_claim).unwrap();
         let across_done = store.list_runs_for_issue(1).unwrap();
@@ -1040,9 +1034,7 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["owner/name", "owner/other"]);
 
-        store
-            .set_repo_max_concurrent("owner/name", 4)
-            .unwrap();
+        store.set_repo_max_concurrent("owner/name", 4).unwrap();
         let updated = store.get_repo("owner/name").unwrap().unwrap();
         assert_eq!(updated.max_concurrent, 4);
         assert_eq!(updated.ready_label, "ready");
@@ -1078,10 +1070,16 @@ mod tests {
         }
 
         let mut repo = NewRepo::new("owner/name", "  ", "./validate");
-        assert!(matches!(store.insert_repo(&repo), Err(LumenError::Usage(_))));
+        assert!(matches!(
+            store.insert_repo(&repo),
+            Err(LumenError::Usage(_))
+        ));
         repo.base_branch = "main".to_string();
         repo.validate_command = "  ".to_string();
-        assert!(matches!(store.insert_repo(&repo), Err(LumenError::Usage(_))));
+        assert!(matches!(
+            store.insert_repo(&repo),
+            Err(LumenError::Usage(_))
+        ));
         repo.validate_command = "./validate".to_string();
 
         let mut bad_label = repo.clone();
@@ -1235,7 +1233,9 @@ mod tests {
             store.block_run(blocked_id, " "),
             Err(LumenError::Usage(_))
         ));
-        store.block_run(blocked_id, "missing acceptance criteria").unwrap();
+        store
+            .block_run(blocked_id, "missing acceptance criteria")
+            .unwrap();
         let blocked = store.get_run(blocked_id).unwrap().unwrap();
         assert_eq!(blocked.phase, PHASE_BLOCKED);
         assert_eq!(
@@ -1284,10 +1284,7 @@ mod tests {
         let id = insert_test_run(&store, "owner/name", 20, 500, 100);
         store.delete_run(id).unwrap();
         assert!(store.get_run(id).unwrap().is_none());
-        assert!(matches!(
-            store.delete_run(id),
-            Err(LumenError::NotFound(_))
-        ));
+        assert!(matches!(store.delete_run(id), Err(LumenError::NotFound(_))));
 
         let active = insert_test_run(&store, "owner/name", 21, 500, 100);
         store.set_run_phase(active, PHASE_PREPARE).unwrap();
@@ -1330,9 +1327,6 @@ mod tests {
                 tx_store.set_setting(SETTING_GLOBAL_MAX_CONCURRENT, "2")
             })
             .unwrap();
-        assert_eq!(
-            store.get_setting(SETTING_GLOBAL_MAX_CONCURRENT).unwrap(),
-            2
-        );
+        assert_eq!(store.get_setting(SETTING_GLOBAL_MAX_CONCURRENT).unwrap(), 2);
     }
 }
