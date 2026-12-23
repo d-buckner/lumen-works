@@ -1232,7 +1232,15 @@ pub fn run_merged_tree_checks(
     let checks = parse_string_list(repo.base_push_checks.as_deref(), "base_push_checks")?;
     let path = merge_worktree_path(ctx, &repo.name, run_id)?;
     if path.exists() {
-        git::remove_worktree(ctx, &repo.name, &path)?;
+        let _ = git::remove_worktree(ctx, &repo.name, &path);
+        if path.exists() {
+            fs::remove_dir_all(&path).map_err(|e| {
+                LumenError::Runtime(format!(
+                    "could not remove stale merge worktree '{}': {e}",
+                    path.display()
+                ))
+            })?;
+        }
     }
     let result = (|| -> Result<MergedTreeOutcome, LumenError> {
         let base_ref = format!("origin/{}", repo.base_branch);
@@ -1272,7 +1280,17 @@ pub fn run_merged_tree_checks(
         }
         Ok(MergedTreeOutcome::Passed)
     })();
-    let cleanup = git::remove_worktree(ctx, &repo.name, &path);
+    let cleanup = git::remove_worktree(ctx, &repo.name, &path).and_then(|()| {
+        if path.exists() {
+            fs::remove_dir_all(&path).map_err(|e| {
+                LumenError::Runtime(format!(
+                    "could not remove temporary merge worktree '{}': {e}",
+                    path.display()
+                ))
+            })?;
+        }
+        Ok(())
+    });
     match result {
         Err(e) => {
             if let Err(cleanup_error) = cleanup {
