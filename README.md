@@ -72,7 +72,7 @@ lumen repo add owner/name --validate './scripts/validate --tier pr'
 
 To use a separate GitHub credential for this repository, pass `--gh-config-dir <dir>`. The directory is a standard `gh` CLI config directory with its own token. Lumen passes `GH_CONFIG_DIR=<dir>` to `gh` and `git` for this repository. Without it, Lumen uses the ambient `gh` auth.
 
-`lumen repo add` creates the missing labels `ready`, `working`, `blocked`, and `human-review`. It reads repository instructions and the PR template. It does not write or copy files into the target repository. Copy `docs/issue-template.md` into your repository manually if you want to use it.
+`lumen repo add` creates the missing labels `ready`, `working`, `review`, `blocked`, and `human-review`. It reads repository instructions and the PR template. It does not write or copy files into the target repository. Copy `docs/issue-template.md` into your repository manually if you want to use it.
 
 Write an issue with the task contract, then add the `ready` label:
 
@@ -100,10 +100,11 @@ lumen doctor
 |---|---|
 | `ready` | The issue is eligible for work. |
 | `working` | One run owns the issue. |
+| `review` | The pull request is open and the run is in review. |
 | `blocked` | A human must answer a question or fix a prerequisite. |
 | `human-review` | A person must review the PR before merge. This fixed label is added only when the risk gate requires it. |
 
-The worker removes `ready`, `working`, and `blocked` when it finishes. The closed issue is the final state. Do not add delivery labels to pull requests. `human-review` stays on the issue until a person acts.
+The worker removes `ready`, `working`, `review`, and `blocked` when it finishes. The closed issue is the final state. Do not add delivery labels to pull requests. `human-review` stays on the issue until a person acts.
 
 ## Issue Contract
 
@@ -176,7 +177,7 @@ lumen mcp
 
 Use `lumen repo set <owner>/<name> gh_config_dir -` to return a repository to the ambient `gh` auth.
 
-`lumen run` claims eligible issues up to the global and repository limits, spawns one child process per run, and exits. `lumen retry` expires the lease so the next tick resumes the same run. `lumen cancel` stops a run and removes its worktree and `working` label. Add `--json` to read commands for machine-readable output. Exit codes: `0` success, `1` runtime error, `2` usage error, `3` blocked or human action needed, `4` not found or no active run.
+`lumen run` claims eligible issues up to the global and repository limits, spawns one child process per run, and exits. `lumen retry` expires the lease so the next tick resumes the same run. `lumen cancel` stops a run and removes its worktree and delivery labels. Add `--json` to read commands for machine-readable output. Exit codes: `0` success, `1` runtime error, `2` usage error, `3` blocked or human action needed, `4` not found or no active run.
 
 ## Attach and Nudge
 

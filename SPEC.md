@@ -176,18 +176,21 @@ live agent session to watch it or steer it in a new direction.
 
 ### 5.1 Labels
 
-Use four labels by default. Names are configurable per repository.
+Use five labels by default. Only the `ready` label name is configurable per
+repository.
 
 | Label | Meaning |
 |---|---|
 | `ready` | Issue is eligible for work. This label name is configurable. |
 | `working` | One run owns the issue. |
+| `review` | The pull request is open and the run is in review. |
 | `blocked` | Human action is required. |
 
 Add the fixed label `human-review` only when the risk gate requires a person.
-Never write delivery labels to a PR. Remove `ready`, `working`, and `blocked`
-when the worker finishes. A closed issue is the final state; there is no `done`
-label.
+Only one delivery state label is on an issue at a time: `ready`, `working`,
+`review`, or `blocked`. Never write delivery labels to a PR. Remove `ready`,
+`working`, `review`, and `blocked` when the worker finishes. A closed issue is
+the final state; there is no `done` label.
 
 ### 5.2 Queue and concurrency
 
@@ -419,7 +422,7 @@ revert run, and do not continue merging.
 ### Phase 6: Close Out
 
 - The merged PR closes the issue through `Fixes #<number>`. Remove `working`,
-  `ready`, and `blocked` from the issue.
+  `ready`, `review`, and `blocked` from the issue.
 - Post one short final comment with the PR link and merged commit.
 - Remove the worktree, delete the local and remote branch, clear the lease.
 
@@ -575,7 +578,7 @@ post a third comment. Do not merge.
 1. Verify `gh auth` and git access.
 2. Detect the default branch.
 3. Create missing labels: `ready` (or the configured name), `working`,
-   `blocked`, `human-review`.
+   `review`, `blocked`, `human-review`.
 4. Read repository instructions and PR template.
 5. Offer to check for an issue template that matches the task contract in
    section 3.3. Do not rewrite repository files automatically.
@@ -644,7 +647,7 @@ Design goals: fast, predictable, scriptable, and helpful when it fails.
   - `lumen logs <issue> [--follow]`: show the local run log tail, including
     recent agent events.
   - `lumen retry <issue>`: expire the lease now so the next tick resumes.
-  - `lumen cancel <issue>`: stop a run, clean worktree, remove `working`.
+  - `lumen cancel <issue>`: stop a run, clean worktree, remove delivery labels.
   - `lumen doctor`: verify `gh`, `git`, agent binary, state dir, labels, locks.
   - `lumen mcp`: run the MCP server on stdio.
 

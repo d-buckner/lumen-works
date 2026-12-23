@@ -512,7 +512,7 @@ fn cli_repo_add_set_and_config_set_print_human_and_json() {
         .contains("matches the task contract"));
     assert_eq!(
         value["labels_created"],
-        serde_json::json!(["ready", "working", "blocked", "human-review"])
+        serde_json::json!(["ready", "working", "review", "blocked", "human-review"])
     );
     assert_eq!(value["labels_present"], serde_json::json!([]));
 
@@ -593,7 +593,7 @@ fn cli_doctor_reports_human_and_json_and_exits_3_on_failure() {
     );
     env.write_labels(
         "owner/name",
-        &["ready", "working", "blocked", "human-review"],
+        &["ready", "working", "review", "blocked", "human-review"],
     );
 
     let healthy_json = env.run(&["doctor", "--json"]);
@@ -995,7 +995,7 @@ fn cli_nudge_retry_cancel_results_and_missing_targets_exit_4() {
     assert_eq!(cancel_value["cancelled"], true);
     assert_eq!(
         cancel_value["labels_removed"],
-        serde_json::json!(["ready", "working", "blocked"])
+        serde_json::json!(["ready", "working", "review", "blocked"])
     );
     let (phase, reason): (String, Option<String>) = conn
         .query_row(
@@ -1008,7 +1008,7 @@ fn cli_nudge_retry_cancel_results_and_missing_targets_exit_4() {
     assert_eq!(reason.as_deref(), Some("cancelled"));
     assert!(env
         .log("gh.log")
-        .contains("issue edit 8 --remove-label ready,working,blocked --repo owner/name"));
+        .contains("issue edit 8 --remove-label ready,working,review,blocked --repo owner/name"));
 
     let cancel_again = env.run(&["cancel", "8"]);
     assert_eq!(cancel_again.status.code(), Some(4));
@@ -1516,7 +1516,7 @@ fn interrupted_tick_during_claim_rolls_back_so_next_tick_starts_issue() {
         .unwrap();
     assert!(phase != "done" && phase != "blocked", "{phase}");
     assert!(env.log("gh_success.log").contains(
-        "issue edit 1 --add-label working --remove-label ready,blocked --repo owner/name"
+        "issue edit 1 --add-label working --remove-label ready,blocked,review --repo owner/name"
     ));
 }
 
@@ -1592,7 +1592,7 @@ fn service_restart_keeps_active_run_issue_children_and_claim_state_consistent() 
     );
     for issue in [1, 2] {
         let expected = format!(
-            "issue edit {issue} --add-label working --remove-label ready,blocked --repo owner/name"
+            "issue edit {issue} --add-label working --remove-label ready,blocked,review --repo owner/name"
         );
         assert!(success.lines().any(|line| line == expected), "{success}");
     }

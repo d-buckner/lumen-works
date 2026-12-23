@@ -15,8 +15,9 @@ use crate::agent::{
 };
 use crate::config::{
     is_active_phase, Ctx, CHILD_TIMEOUT_SECS, COMMENT_MARKER_PREFIX, HEARTBEAT_SECS, LABEL_BLOCKED,
-    LABEL_READY, LABEL_WORKING, LEASE_SECS, PHASE_BLOCKED, PHASE_CLAIM, PHASE_DONE, PHASE_FIX,
-    PHASE_IMPLEMENT, PHASE_MERGE, PHASE_PR, PHASE_PREPARE, PHASE_REVIEW,
+    LABEL_HUMAN_REVIEW, LABEL_READY, LABEL_REVIEW, LABEL_WORKING, LEASE_SECS, PHASE_BLOCKED,
+    PHASE_CLAIM, PHASE_DONE, PHASE_FIX, PHASE_IMPLEMENT, PHASE_MERGE, PHASE_PR, PHASE_PREPARE,
+    PHASE_REVIEW,
 };
 use crate::error::LumenError;
 use crate::git;
@@ -330,12 +331,16 @@ fn block_flow(
     log.decision(&format!("blocked: {reason}"));
     log.log(&format!("question: {}", question.summary));
     store.block_run(run.id, reason)?;
-    github::edit_issue_labels(
-        repo,
-        run.issue,
-        &[LABEL_BLOCKED],
-        &[LABEL_READY, LABEL_WORKING],
-    )?;
+    let details = github::issue_details(repo, run.issue)?;
+    let remove_candidates = [
+        repo.ready_label.as_str(),
+        LABEL_READY,
+        LABEL_WORKING,
+        LABEL_REVIEW,
+    ];
+    let remove = merge::label_removals_present(&details.labels, &remove_candidates);
+    let remove_refs: Vec<&str> = remove.iter().map(String::as_str).collect();
+    github::edit_issue_labels(repo, run.issue, &[LABEL_BLOCKED], &remove_refs)?;
     let comments = github::list_comments(repo, run.issue)?;
     let body = blocked_comment_body(run.id, run.issue, reason, question, &ctx.log_path(run.id));
     match unique_question_comment(&comments) {
@@ -761,6 +766,16 @@ fn handle_pr_phase(
         store.set_run_pr_number(run.id, number)?;
         number
     };
+    let label_candidates = [
+        repo.ready_label.as_str(),
+        LABEL_READY,
+        LABEL_WORKING,
+        LABEL_BLOCKED,
+        LABEL_HUMAN_REVIEW,
+    ];
+    let remove = merge::label_removals_present(&details.labels, &label_candidates);
+    let remove_refs: Vec<&str> = remove.iter().map(String::as_str).collect();
+    github::edit_issue_labels(repo, run.issue, &[LABEL_REVIEW], &remove_refs)?;
     log.log(&format!("pull request #{pr_number} is ready for review"));
     store.clear_run_session_id(run.id)?;
     store.set_run_phase(run.id, PHASE_REVIEW)?;
@@ -1686,6 +1701,18 @@ if len(args) >= 2 and args[0] == "issue" and args[1] == "view":
     print(pathlib.Path(cfg["issue_json"]).read_text())
     sys.exit(0)
 if len(args) >= 2 and args[0] == "issue" and args[1] == "edit":
+    issue_path = pathlib.Path(cfg["issue_json"])
+    issue = json.loads(issue_path.read_text())
+    labels = issue.get("labels", [])
+    if "--add-label" in args:
+        for name in field("--add-label").split(","):
+            if name and not any(l.get("name", "").lower() == name.lower() for l in labels):
+                labels.append({"name": name})
+    if "--remove-label" in args:
+        removals = {n.lower() for n in field("--remove-label").split(",")}
+        labels = [l for l in labels if l.get("name", "").lower() not in removals]
+    issue["labels"] = labels
+    issue_path.write_text(json.dumps(issue))
     sys.exit(0)
 if len(args) >= 2 and args[0] == "issue" and args[1] == "create":
     print("https://github.com/o/r/issues/99")
@@ -1866,7 +1893,7 @@ sys.exit(0)
         let store = Store::open(&ctx).unwrap();
         let mut repo = NewRepo::new("o/r", "main", "true");
         repo.agent_command = Some(pi_script.display().to_string());
-        repo.ready_label = Some("ready".to_string());
+        repo.ready_label = Some("go".to_string());
         store.insert_repo(&repo).unwrap();
         let now = now_unix();
         let branch = git::branch_name(1, "Add the feature");
@@ -1903,8 +1930,7 @@ sys.exit(0)
             .unwrap()
             .contains("missing required contract"));
         let gh = fs::read_to_string(&fix.gh_log).unwrap();
-        assert!(gh.contains("--add-label blocked"));
-        assert!(gh.contains("--remove-label ready,working"));
+        assert!(gh.contains("issue edit 1 --add-label blocked --repo o/r"));
         assert!(gh.contains("--method POST"));
         assert!(!gh.contains("pr create"));
         let branch = git::branch_name(1, "Add the feature");
@@ -1914,6 +1940,45 @@ sys.exit(0)
             .worktree_path("o/r", 1, fix.run_id)
             .unwrap()
             .exists());
+    }
+
+    #[test]
+    fn blocked_flow_removes_configured_ready_label() {
+        let fix = setup(
+            "## Problem\nx\n",
+            "[]",
+            ":",
+            "{\"status\":\"done\",\"summary\":\"ok\"}",
+            false,
+        );
+        let issue_json_path = fix._tmp.path().join("bin/gh-state/issue.json");
+        let mut issue_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&issue_json_path).unwrap()).unwrap();
+        issue_json["labels"] = serde_json::json!([
+            {"name": "go"},
+            {"name": "ready"},
+            {"name": "working"},
+            {"name": "review"}
+        ]);
+        fs::write(&issue_json_path, issue_json.to_string()).unwrap();
+
+        run_issue(&fix.ctx, fix.run_id).unwrap();
+
+        let gh = fs::read_to_string(&fix.gh_log).unwrap();
+        assert!(
+            gh.contains("issue edit 1 --add-label blocked --remove-label go,ready,working,review"),
+            "gh log: {gh}"
+        );
+        let labels: Vec<String> = serde_json::from_str::<serde_json::Value>(
+            &fs::read_to_string(&issue_json_path).unwrap(),
+        )
+        .unwrap()["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| label["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(labels, vec!["blocked"]);
     }
 
     #[test]
@@ -1950,6 +2015,17 @@ sys.exit(0)
             "{\"status\":\"done\",\"summary\":\"added\"}",
             true,
         );
+        let issue_json_path = fix._tmp.path().join("bin/gh-state/issue.json");
+        let mut issue_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&issue_json_path).unwrap()).unwrap();
+        issue_json["labels"] = serde_json::json!([
+            {"name": "go"},
+            {"name": "ready"},
+            {"name": "working"},
+            {"name": "blocked"},
+            {"name": "human-review"}
+        ]);
+        fs::write(&issue_json_path, issue_json.to_string()).unwrap();
         run_issue(&fix.ctx, fix.run_id).unwrap();
         let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
         assert_eq!(run.phase, "done");
@@ -1974,6 +2050,13 @@ sys.exit(0)
         assert!(run.base_sha.is_some());
         let log = fs::read_to_string(fix.ctx.log_path(fix.run_id)).unwrap();
         assert!(log.contains("phase=implement"));
+        let gh = fs::read_to_string(&fix.gh_log).unwrap();
+        assert!(
+            gh.contains(
+                "issue edit 1 --add-label review --remove-label go,ready,working,blocked,human-review"
+            ),
+            "gh log: {gh}"
+        );
         let argv = fs::read_to_string(&fix.pi_argv_log).unwrap();
         assert!(!argv.lines().any(|line| line == "--session"));
     }

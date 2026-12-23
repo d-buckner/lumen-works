@@ -12,8 +12,8 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::SigId;
 
 use crate::config::{
-    ensure_private_dir, is_active_phase, Ctx, LABEL_BLOCKED, LABEL_WORKING, LEASE_SECS,
-    PHASE_BLOCKED, SETTING_GLOBAL_MAX_CONCURRENT, TRANSIENT_RETRIES,
+    ensure_private_dir, is_active_phase, Ctx, LABEL_BLOCKED, LABEL_REVIEW, LABEL_WORKING,
+    LEASE_SECS, PHASE_BLOCKED, SETTING_GLOBAL_MAX_CONCURRENT, TRANSIENT_RETRIES,
 };
 use crate::error::LumenError;
 use crate::git;
@@ -286,7 +286,7 @@ fn claim_ready_issues(
             }
             ClaimOutcome::AlreadyActive => continue,
         };
-        let remove_labels = [repo.ready_label.as_str(), LABEL_BLOCKED];
+        let remove_labels = [repo.ready_label.as_str(), LABEL_BLOCKED, LABEL_REVIEW];
         if let Err(err) =
             edit_labels_with_retry(&repo, issue.number, &[LABEL_WORKING], &remove_labels)
         {
@@ -644,7 +644,7 @@ exit 0
             && call.contains("--label go")
             && call.contains("--repo owner/a")));
         assert!(gh_calls.iter().any(|call| {
-            call == "issue edit 7 --add-label working --remove-label go,blocked --repo owner/a"
+            call == "issue edit 7 --add-label working --remove-label go,blocked,review --repo owner/a"
         }));
 
         let lumen_calls = fake.wait_for_lumen_calls(1);
