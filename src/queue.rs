@@ -1206,12 +1206,16 @@ exit 0
         let blocked_path = ctx.worktree_path("owner/a", 2, blocked).unwrap();
         let done_path = ctx.worktree_path("owner/a", 3, done).unwrap();
         let stale_path = ctx.worktree_path("owner/a", 4, 99).unwrap();
+        let active_merge = crate::merge::merge_worktree_path(&ctx, "owner/a", active).unwrap();
+        let stale_merge = crate::merge::merge_worktree_path(&ctx, "owner/a", 99).unwrap();
         let outside_path = fake.root.join("outside");
         for path in [
             &active_path,
             &blocked_path,
             &done_path,
             &stale_path,
+            &active_merge,
+            &stale_merge,
             &outside_path,
         ] {
             fs::create_dir_all(path).unwrap();
@@ -1222,12 +1226,16 @@ exit 0
              worktree {}\nHEAD 333\nbranch refs/heads/lumen/issue-2-blocked\n\n\
              worktree {}\nHEAD 444\nbranch refs/heads/lumen/issue-3-done\n\n\
              worktree {}\nHEAD 555\nbranch refs/heads/lumen/issue-4-stale\n\n\
+             worktree {}\nHEAD 777\nbranch refs/heads/lumen/issue-1-merge\n\n\
+             worktree {}\nHEAD 888\nbranch refs/heads/lumen/issue-6-merge\n\n\
              worktree {}\nHEAD 666\nbranch refs/heads/lumen/issue-5-outside\n",
             clone.display(),
             active_path.display(),
             blocked_path.display(),
             done_path.display(),
             stale_path.display(),
+            active_merge.display(),
+            stale_merge.display(),
             outside_path.display(),
         );
         fs::write(fake.root.join("git_worktrees.txt"), worktrees).unwrap();
@@ -1251,6 +1259,12 @@ exit 0
         assert!(!calls
             .iter()
             .any(|call| call.contains(&blocked_path.display().to_string())));
+        assert!(calls
+            .iter()
+            .any(|call| call == &format!("worktree remove --force {}", stale_merge.display())));
+        assert!(!calls
+            .iter()
+            .any(|call| call.contains(&active_merge.display().to_string())));
         assert!(!calls
             .iter()
             .any(|call| call.contains(&outside_path.display().to_string())));

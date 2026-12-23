@@ -90,11 +90,13 @@ pub fn run_shell(
         .map_err(|e| LumenError::Runtime(format!("could not run command '{command}': {e}")))?;
     if let Some(input) = stdin {
         if let Some(mut handle) = child.stdin.take() {
-            handle.write_all(input.as_bytes()).map_err(|e| {
-                LumenError::Runtime(format!(
-                    "could not write stdin for command '{command}': {e}"
-                ))
-            })?;
+            if let Err(e) = handle.write_all(input.as_bytes()) {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(LumenError::Runtime(format!(
+                        "could not write stdin for command '{command}': {e}"
+                    )));
+                }
+            }
         }
     }
     let output = child
@@ -669,6 +671,35 @@ fn prepare_pr_body(
     })
 }
 
+fn prepare_pr_body_for_run(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    details: &github::IssueDetails,
+    log: &RunLog,
+    worktree: &Path,
+) -> Result<Option<pr_body::BodyCheckOutcome>, LumenError> {
+    match prepare_pr_body(ctx, store, repo, run, details, log, worktree) {
+        Ok(outcome) => Ok(Some(outcome)),
+        Err(LumenError::Blocked(reason)) => {
+            let question = Question {
+                summary: format!(
+                    "{reason}. Should I update the issue contract to authorize this change?"
+                ),
+                options: vec![
+                    "Update the issue contract".to_string(),
+                    "Cancel".to_string(),
+                ],
+                recommended: 0,
+            };
+            block_flow(ctx, store, log, repo, run, &reason, &question)?;
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn handle_pr_phase(
     ctx: &Ctx,
     store: &Store,
@@ -685,7 +716,10 @@ fn handle_pr_phase(
             worktree.display()
         )));
     }
-    let outcome = prepare_pr_body(ctx, store, repo, run, &details, log, &worktree)?;
+    let Some(outcome) = prepare_pr_body_for_run(ctx, store, repo, run, &details, log, &worktree)?
+    else {
+        return Ok(());
+    };
     let body = match outcome {
         pr_body::BodyCheckOutcome::Accepted(body) => body,
         pr_body::BodyCheckOutcome::Blocked { reason, question } => {
@@ -977,7 +1011,11 @@ fn handle_review_phase(
             }
             store.set_run_head_sha(run.id, &new_head)?;
             git::push_force_with_lease(&worktree, &run.branch, repo)?;
-            let body_outcome = prepare_pr_body(ctx, store, repo, &run, &details, log, &worktree)?;
+            let Some(body_outcome) =
+                prepare_pr_body_for_run(ctx, store, repo, &run, &details, log, &worktree)?
+            else {
+                return Ok(false);
+            };
             let body = match body_outcome {
                 pr_body::BodyCheckOutcome::Accepted(body) => body,
                 pr_body::BodyCheckOutcome::Blocked { reason, question } => {
@@ -1099,7 +1137,11 @@ fn finish_gate_fix(
     git::push_force_with_lease(&worktree, &run.branch, repo)?;
     let mut fresh_run = run.clone();
     fresh_run.head_sha = Some(new_head.clone());
-    let body_outcome = prepare_pr_body(ctx, store, repo, &fresh_run, &details, log, &worktree)?;
+    let Some(body_outcome) =
+        prepare_pr_body_for_run(ctx, store, repo, &fresh_run, &details, log, &worktree)?
+    else {
+        return Ok(MergeStep::Done);
+    };
     let body = match body_outcome {
         pr_body::BodyCheckOutcome::Accepted(body) => body,
         pr_body::BodyCheckOutcome::Blocked { reason, question } => {
@@ -1164,7 +1206,11 @@ fn handle_merge_phase(
             let details = github::issue_details(repo, run.issue)?;
             let mut fresh = run.clone();
             fresh.head_sha = store.get_run(run.id)?.and_then(|r| r.head_sha);
-            let body_outcome = prepare_pr_body(ctx, store, repo, &fresh, &details, log, &worktree)?;
+            let Some(body_outcome) =
+                prepare_pr_body_for_run(ctx, store, repo, &fresh, &details, log, &worktree)?
+            else {
+                return Ok(MergeStep::Done);
+            };
             let body = match body_outcome {
                 pr_body::BodyCheckOutcome::Accepted(body) => body,
                 pr_body::BodyCheckOutcome::Blocked { reason, question } => {
@@ -1564,6 +1610,16 @@ mod tests {
     }
 
     #[test]
+    fn run_shell_returns_child_exit_status_when_stdin_closes_early() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::with_state_dir(tmp.path().join("state"));
+        let log = RunLog::open(tmp.path().join("run.log")).unwrap();
+        let input = "x".repeat(1024 * 1024);
+        let result = run_shell(&ctx, &log, tmp.path(), "exit 3", 5, Some(&input)).unwrap();
+        assert_eq!(result.exit_code, 3);
+    }
+
+    #[test]
     fn lease_monitor_heartbeats_active_run() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = Ctx::with_state_dir(tmp.path().join("state"));
@@ -1934,6 +1990,17 @@ sys.exit(0)
             "{\"status\":\"done\",\"summary\":\"ok\"}",
             false,
         );
+        let now = now_unix();
+        let other_branch = "lumen/issue-2-other";
+        let other_id = fix
+            .store
+            .insert_run("o/r", 2, other_branch, now + LEASE_SECS, now)
+            .unwrap();
+        let other_merge = crate::merge::merge_worktree_path(&fix.ctx, "o/r", other_id).unwrap();
+        let stale_merge = crate::merge::merge_worktree_path(&fix.ctx, "o/r", 99).unwrap();
+        git::worktree_add_detached(&fix.ctx, "o/r", &other_merge, "main").unwrap();
+        git::worktree_add_detached(&fix.ctx, "o/r", &stale_merge, "main").unwrap();
+
         run_issue(&fix.ctx, fix.run_id).unwrap();
         let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
         assert_eq!(run.phase, "blocked");
@@ -1952,6 +2019,8 @@ sys.exit(0)
             .worktree_path("o/r", 1, fix.run_id)
             .unwrap()
             .exists());
+        assert!(other_merge.exists());
+        assert!(!stale_merge.exists());
     }
 
     #[test]
