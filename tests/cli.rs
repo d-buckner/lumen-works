@@ -1623,10 +1623,11 @@ fn update_script_completes_during_active_tick_without_stopping_active_runs() {
         &UPDATE_SYSTEMCTL_SCRIPT.replace("__ROOT__", &root.display().to_string()),
     );
 
-    let active = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut active = Command::new("sleep").arg("30").spawn().unwrap();
+    let active_pid = active.id();
     let mut guard = ProcessGuard::new();
-    guard.track(active.id());
-    fs::write(root.join("service.pid"), active.id().to_string()).unwrap();
+    guard.track(active_pid);
+    fs::write(root.join("service.pid"), active_pid.to_string()).unwrap();
     let mut paths = vec![bin.as_os_str().to_os_string()];
     if let Some(old) = env::var_os("PATH") {
         paths.extend(env::split_paths(&old).map(|path| path.into_os_string()));
@@ -1645,9 +1646,11 @@ fn update_script_completes_during_active_tick_without_stopping_active_runs() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        process_alive(active.id()),
+        process_alive(active_pid),
         "update.sh stopped the active run"
     );
+    active.kill().unwrap();
+    active.wait().unwrap();
     let systemctl_log = fs::read_to_string(root.join("systemctl.log")).unwrap_or_default();
     assert!(
         systemctl_log.contains("--user restart lumen.timer"),
