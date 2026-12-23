@@ -364,6 +364,24 @@ impl LeaseMonitor {
         log: RunLog,
         agent_pid: Arc<AtomicU32>,
     ) -> Result<Self, LumenError> {
+        Self::start_with(
+            ctx,
+            run_id,
+            log,
+            agent_pid,
+            Duration::from_secs(HEARTBEAT_SECS),
+            LEASE_SECS,
+        )
+    }
+
+    fn start_with(
+        ctx: Ctx,
+        run_id: i64,
+        log: RunLog,
+        agent_pid: Arc<AtomicU32>,
+        heartbeat: Duration,
+        lease_secs: i64,
+    ) -> Result<Self, LumenError> {
         let stop = Arc::new(AtomicBool::new(false));
         let signal = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
@@ -399,12 +417,12 @@ impl LeaseMonitor {
                     let _ = store.set_run_lease(run_id, now);
                     break;
                 }
-                if last_heartbeat.elapsed() >= Duration::from_secs(HEARTBEAT_SECS) {
-                    let _ = store.set_run_lease(run_id, now + LEASE_SECS);
+                if last_heartbeat.elapsed() >= heartbeat {
+                    let _ = store.set_run_lease(run_id, now + lease_secs);
                     last_heartbeat = Instant::now();
                 }
                 let elapsed = last_heartbeat.elapsed();
-                let sleep_for = Duration::from_secs(HEARTBEAT_SECS)
+                let sleep_for = heartbeat
                     .saturating_sub(elapsed)
                     .min(Duration::from_secs(1));
                 thread::sleep(sleep_for);
@@ -418,15 +436,17 @@ impl LeaseMonitor {
         })
     }
 
-    fn finish(mut self) {
+    fn was_interrupted(&self) -> bool {
+        self.signal.load(Ordering::SeqCst) || self.timed_out.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for LeaseMonitor {
+    fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-    }
-
-    fn was_interrupted(&self) -> bool {
-        self.signal.load(Ordering::SeqCst) || self.timed_out.load(Ordering::SeqCst)
     }
 }
 
@@ -1324,6 +1344,8 @@ fn run_issue_inner(
     log: &RunLog,
 ) -> Result<(), LumenError> {
     let mut run = initial_run.clone();
+    let agent_pid = Arc::new(AtomicU32::new(0));
+    let monitor = LeaseMonitor::start(ctx.clone(), run.id, log.clone(), Arc::clone(&agent_pid))?;
 
     // Claim phase.
     if run.phase == PHASE_CLAIM {
@@ -1381,9 +1403,6 @@ fn run_issue_inner(
             store.set_run_base_sha(run.id, &base_sha)?;
             run.base_sha = Some(base_sha);
         }
-        let agent_pid = Arc::new(AtomicU32::new(0));
-        let monitor =
-            LeaseMonitor::start(ctx.clone(), run.id, log.clone(), Arc::clone(&agent_pid))?;
         let (session, relay) =
             start_agent_session(ctx, store, repo, &run, &workdir, log, &agent_pid)?;
         let prompt = if run.session_id.is_some() {
@@ -1393,7 +1412,6 @@ fn run_issue_inner(
         };
         let turn = session.run_structured_turn(&prompt, Duration::from_secs(CHILD_TIMEOUT_SECS));
         let interrupted = monitor.was_interrupted();
-        monitor.finish();
         let result = match turn {
             Ok(result) => result,
             Err(err) => {
@@ -1516,6 +1534,31 @@ mod tests {
         let log = RunLog::open(tmp.path().join("run.log")).unwrap();
         let result = run_shell(&ctx, &log, tmp.path(), "exit 7", 5, None).unwrap();
         assert_eq!(result.exit_code, 7);
+    }
+
+    #[test]
+    fn lease_monitor_heartbeats_active_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::with_state_dir(tmp.path().join("state"));
+        let store = Store::open(&ctx).unwrap();
+        let run_id = store
+            .insert_run("o/r", 1, "lumen/issue-1-work", 100, 10)
+            .unwrap();
+        let log = RunLog::open(tmp.path().join("run.log")).unwrap();
+        let pid = Arc::new(AtomicU32::new(0));
+        let monitor =
+            LeaseMonitor::start_with(ctx, run_id, log, pid, Duration::from_millis(20), 300)
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let run = store.get_run(run_id).unwrap().unwrap();
+            if run.lease_until > 100 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "lease did not heartbeats");
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(monitor);
     }
 
     #[test]
