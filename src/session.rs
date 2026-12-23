@@ -104,6 +104,7 @@ impl SessionRelay {
         Ok(relay)
     }
 
+    #[cfg(test)]
     pub fn rebind(&self, writer: AgentWriter) -> Result<(), LumenError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(LumenError::Runtime("session relay is closed".to_string()));

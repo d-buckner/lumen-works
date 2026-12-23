@@ -342,7 +342,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::{Barrier, MutexGuard};
+    use std::sync::Barrier;
     use std::time::Instant;
 
     use crate::test_support::PATH_LOCK as TEST_PATH_LOCK;

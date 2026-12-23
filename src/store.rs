@@ -161,6 +161,7 @@ pub struct NewRepo {
 }
 
 impl NewRepo {
+    #[cfg(test)]
     pub fn new(
         name: impl Into<String>,
         base_branch: impl Into<String>,
@@ -542,6 +543,7 @@ impl Store {
         self.query_runs(&sql, ())
     }
 
+    #[cfg(test)]
     pub fn list_runs_for_issue(&self, issue: i64) -> Result<Vec<Run>, LumenError> {
         let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE issue = ?1 ORDER BY id DESC");
         self.query_runs(&sql, params![issue])

@@ -198,6 +198,7 @@ fn format_issue_comment(comment: &IssueComment) -> String {
     format!("- {author}: {}", comment.body.replace('\n', " "))
 }
 
+#[cfg(test)]
 pub fn parse_verdict(final_text: &str) -> Result<ReviewVerdict, LumenError> {
     parse_verdict_detail(final_text).map_err(|_| invalid_verdict_error())
 }
@@ -877,6 +878,7 @@ impl ReviewRoundTracker {
         }
     }
 
+    #[cfg(test)]
     pub fn fix_rounds(&self) -> u32 {
         self.fix_rounds
     }
@@ -982,7 +984,6 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use std::sync::MutexGuard;
     use tempfile::TempDir;
 
     struct FakeGh {

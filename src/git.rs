@@ -513,7 +513,6 @@ mod tests {
     use crate::test_support::{test_repo, PATH_LOCK};
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::MutexGuard;
     use tempfile::TempDir;
 
     struct FakePath {

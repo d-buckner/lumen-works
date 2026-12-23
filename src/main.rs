@@ -25,7 +25,7 @@ pub mod test_support {
     }
 
     pub struct PathGuard {
-        guard: Option<MutexGuard<'static, ()>>,
+        _guard: Option<MutexGuard<'static, ()>>,
     }
 
     impl PathGuard {
@@ -60,7 +60,7 @@ pub mod test_support {
             } else {
                 None
             };
-            Ok(PathGuard { guard })
+            Ok(PathGuard { _guard: guard })
         }
     }
 
