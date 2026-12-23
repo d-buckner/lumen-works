@@ -2141,7 +2141,7 @@ mod tests {
     }
 
     struct FakeSttyEnv {
-        _guard: MutexGuard<'static, ()>,
+        _guard: crate::test_support::PathGuard,
         _dir: TempDir,
         root: PathBuf,
         old_path: Option<OsString>,

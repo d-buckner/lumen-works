@@ -498,7 +498,7 @@ mod tests {
     use tempfile::TempDir;
 
     struct FakePath {
-        _guard: MutexGuard<'static, ()>,
+        _guard: crate::test_support::PathGuard,
         old: Option<OsString>,
     }
 

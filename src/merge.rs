@@ -2066,7 +2066,7 @@ mod tests {
     use std::sync::MutexGuard;
 
     struct FakeGh {
-        _guard: MutexGuard<'static, ()>,
+        _guard: crate::test_support::PathGuard,
         _dir: tempfile::TempDir,
         log_path: PathBuf,
         original_path: Option<OsString>,

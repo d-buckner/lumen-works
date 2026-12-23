@@ -1643,7 +1643,7 @@ done
     }
 
     struct FakeEnv {
-        _guard: MutexGuard<'static, ()>,
+        _guard: crate::test_support::PathGuard,
         _dir: TempDir,
         root: PathBuf,
         old_path: Option<OsString>,
@@ -2822,7 +2822,7 @@ done
 
         let gh_log = env.gh_log();
         assert!(gh_log.contains("auth status"));
-        assert!(gh_log.contains("repo view --json defaultBranchRef --repo owner/name"));
+        assert!(gh_log.contains("repo view owner/name --json defaultBranchRef"));
         assert!(gh_log.contains("label list --limit 1000 --json name --repo owner/name"));
         assert!(gh_log.contains(
             "label create working --color fbca04 --description One run owns the issue. --repo owner/name"

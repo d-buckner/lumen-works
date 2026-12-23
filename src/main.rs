@@ -16,9 +16,55 @@ mod store;
 
 #[cfg(test)]
 pub mod test_support {
-    use std::sync::Mutex;
+    use std::cell::Cell;
+    use std::sync::{Mutex, MutexGuard};
 
-    pub static PATH_LOCK: Mutex<()> = Mutex::new(());
+    static PATH_MUTEX: Mutex<()> = Mutex::new(());
+    thread_local! {
+        static PATH_DEPTH: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub struct PathGuard {
+        guard: Option<MutexGuard<'static, ()>>,
+    }
+
+    impl PathGuard {
+        pub fn into_inner(self) -> Self {
+            self
+        }
+    }
+
+    impl std::fmt::Debug for PathGuard {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("PathGuard")
+        }
+    }
+
+    impl Drop for PathGuard {
+        fn drop(&mut self) {
+            PATH_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+
+    pub struct PathLock;
+
+    impl PathLock {
+        pub fn lock(&self) -> Result<PathGuard, PathGuard> {
+            let root = PATH_DEPTH.with(|depth| {
+                let current = depth.get();
+                depth.set(current + 1);
+                current == 0
+            });
+            let guard = if root {
+                Some(PATH_MUTEX.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                None
+            };
+            Ok(PathGuard { guard })
+        }
+    }
+
+    pub static PATH_LOCK: PathLock = PathLock;
 }
 
 fn main() {

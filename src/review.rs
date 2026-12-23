@@ -749,7 +749,7 @@ mod tests {
     use tempfile::TempDir;
 
     struct FakeGh {
-        _guard: MutexGuard<'static, ()>,
+        _guard: crate::test_support::PathGuard,
         _dir: TempDir,
         log_path: PathBuf,
         original_path: Option<OsString>,

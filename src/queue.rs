@@ -341,7 +341,7 @@ mod tests {
     use crate::test_support::PATH_LOCK as TEST_PATH_LOCK;
 
     struct FakeQueue {
-        _guard: MutexGuard<'static, ()>,
+        _guard: crate::test_support::PathGuard,
         _dir: tempfile::TempDir,
         root: PathBuf,
         lumen_bin: PathBuf,
