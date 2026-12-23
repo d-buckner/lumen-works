@@ -2188,6 +2188,9 @@ mod tests {
     }
 
     fn git_unlocked(cwd: &Path, args: &[&str]) -> std::process::Output {
+        let _guard = crate::test_support::PATH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         Command::new("git")
             .args(args)
             .current_dir(cwd)
