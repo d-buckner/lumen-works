@@ -331,12 +331,16 @@ fn block_flow(
     log.decision(&format!("blocked: {reason}"));
     log.log(&format!("question: {}", question.summary));
     store.block_run(run.id, reason)?;
-    github::edit_issue_labels(
-        repo,
-        run.issue,
-        &[LABEL_BLOCKED],
-        &[LABEL_READY, LABEL_WORKING, LABEL_REVIEW],
-    )?;
+    let details = github::issue_details(repo, run.issue)?;
+    let remove_candidates = [
+        repo.ready_label.as_str(),
+        LABEL_READY,
+        LABEL_WORKING,
+        LABEL_REVIEW,
+    ];
+    let remove = merge::label_removals_present(&details.labels, &remove_candidates);
+    let remove_refs: Vec<&str> = remove.iter().map(String::as_str).collect();
+    github::edit_issue_labels(repo, run.issue, &[LABEL_BLOCKED], &remove_refs)?;
     let comments = github::list_comments(repo, run.issue)?;
     let body = blocked_comment_body(run.id, run.issue, reason, question, &ctx.log_path(run.id));
     match unique_question_comment(&comments) {
@@ -1926,8 +1930,7 @@ sys.exit(0)
             .unwrap()
             .contains("missing required contract"));
         let gh = fs::read_to_string(&fix.gh_log).unwrap();
-        assert!(gh.contains("--add-label blocked"));
-        assert!(gh.contains("--remove-label ready,working,review"));
+        assert!(gh.contains("issue edit 1 --add-label blocked --repo o/r"));
         assert!(gh.contains("--method POST"));
         assert!(!gh.contains("pr create"));
         let branch = git::branch_name(1, "Add the feature");
@@ -1937,6 +1940,45 @@ sys.exit(0)
             .worktree_path("o/r", 1, fix.run_id)
             .unwrap()
             .exists());
+    }
+
+    #[test]
+    fn blocked_flow_removes_configured_ready_label() {
+        let fix = setup(
+            "## Problem\nx\n",
+            "[]",
+            ":",
+            "{\"status\":\"done\",\"summary\":\"ok\"}",
+            false,
+        );
+        let issue_json_path = fix._tmp.path().join("bin/gh-state/issue.json");
+        let mut issue_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&issue_json_path).unwrap()).unwrap();
+        issue_json["labels"] = serde_json::json!([
+            {"name": "go"},
+            {"name": "ready"},
+            {"name": "working"},
+            {"name": "review"}
+        ]);
+        fs::write(&issue_json_path, issue_json.to_string()).unwrap();
+
+        run_issue(&fix.ctx, fix.run_id).unwrap();
+
+        let gh = fs::read_to_string(&fix.gh_log).unwrap();
+        assert!(
+            gh.contains("issue edit 1 --add-label blocked --remove-label go,ready,working,review"),
+            "gh log: {gh}"
+        );
+        let labels: Vec<String> = serde_json::from_str::<serde_json::Value>(
+            &fs::read_to_string(&issue_json_path).unwrap(),
+        )
+        .unwrap()["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| label["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(labels, vec!["blocked"]);
     }
 
     #[test]
