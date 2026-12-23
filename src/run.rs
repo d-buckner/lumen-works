@@ -1990,6 +1990,17 @@ sys.exit(0)
             "{\"status\":\"done\",\"summary\":\"ok\"}",
             false,
         );
+        let now = now_unix();
+        let other_branch = "lumen/issue-2-other";
+        let other_id = fix
+            .store
+            .insert_run("o/r", 2, other_branch, now + LEASE_SECS, now)
+            .unwrap();
+        let other_merge = crate::merge::merge_worktree_path(&fix.ctx, "o/r", other_id).unwrap();
+        let stale_merge = crate::merge::merge_worktree_path(&fix.ctx, "o/r", 99).unwrap();
+        git::worktree_add_detached(&fix.ctx, "o/r", &other_merge, "main").unwrap();
+        git::worktree_add_detached(&fix.ctx, "o/r", &stale_merge, "main").unwrap();
+
         run_issue(&fix.ctx, fix.run_id).unwrap();
         let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
         assert_eq!(run.phase, "blocked");
@@ -2008,6 +2019,8 @@ sys.exit(0)
             .worktree_path("o/r", 1, fix.run_id)
             .unwrap()
             .exists());
+        assert!(other_merge.exists());
+        assert!(!stale_merge.exists());
     }
 
     #[test]
