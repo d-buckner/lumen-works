@@ -427,6 +427,11 @@ impl Store {
         self.query_runs(&sql, ())
     }
 
+    pub fn list_unfinished_runs(&self) -> Result<Vec<Run>, LumenError> {
+        let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE phase != 'done' ORDER BY id");
+        self.query_runs(&sql, ())
+    }
+
     pub fn list_runs_for_issue(&self, issue: i64) -> Result<Vec<Run>, LumenError> {
         let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE issue = ?1 ORDER BY id DESC");
         self.query_runs(&sql, params![issue])
