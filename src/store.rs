@@ -1,6 +1,8 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension, Params, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Params, Transaction, TransactionBehavior,
+};
 
 use crate::config::{
     ensure_private_dir, parse_repo_name, valid_phases, Ctx, DEFAULT_AGENT_COMMAND,
@@ -210,6 +212,40 @@ impl Store {
         conn.execute_batch(&schema_sql())
             .map_err(|e| sqlite_error("create schema", e))?;
         Ok(Self { conn })
+    }
+
+    pub fn open_existing(ctx: &Ctx) -> Result<Self, LumenError> {
+        let path = ctx.db_path();
+        if !path.is_file() {
+            return Err(LumenError::NotFound(format!(
+                "state database '{}' does not exist",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|e| sqlite_error("open state database", e))?;
+        conn.busy_timeout(Duration::from_millis(5000))
+            .map_err(|e| sqlite_error("set SQLite busy timeout", e))?;
+        Ok(Self { conn })
+    }
+
+    pub fn schema_present(&self) -> Result<bool, LumenError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE
+                    (type = 'table' AND name IN ('settings', 'repos', 'runs'))
+                    OR (type = 'index' AND name = 'one_active_run')",
+            )
+            .map_err(|e| sqlite_error("check state database schema", e))?;
+        let names: Vec<String> = stmt
+            .query_map((), |row| row.get(0))
+            .map_err(|e| sqlite_error("check state database schema", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| sqlite_error("check state database schema", e))?;
+        Ok(["settings", "repos", "runs", "one_active_run"]
+            .iter()
+            .all(|expected| names.iter().any(|name| name == expected)))
     }
 
     pub fn get_setting(&self, key: &str) -> Result<i64, LumenError> {
