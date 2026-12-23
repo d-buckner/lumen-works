@@ -374,12 +374,6 @@ fn build_why(issue: &IssueInput) -> String {
 fn build_architectural_fit(input: &PrBodyInput) -> Result<String, LumenError> {
     let report = &input.scope_report;
     let mut problems = Vec::new();
-    for path in &report.out_of_scope_new_files {
-        problems.push(format!("new file '{path}' is outside the task scope"));
-    }
-    for path in &report.unplanned_abstractions {
-        problems.push(format!("unplanned abstraction in '{path}'"));
-    }
     for entry in &report.new_dependencies {
         if !dependency_authorized(entry, &input.issue.body, &input.plan) {
             problems.push(format!("unauthorized dependency change: {entry}"));
@@ -1192,29 +1186,29 @@ mod tests {
     }
 
     #[test]
-    fn architectural_fit_rejects_unplanned_design_changes() {
+    fn architectural_fit_leaves_scope_to_reviewer_and_blocks_unauthorized_dependencies() {
         let tmp = tempfile::tempdir().unwrap();
         let mut input = sample_input(tmp.path());
         input.scope_report = ScopeReport {
             out_of_scope_new_files: vec!["outside/new.rs".to_string()],
             ..ScopeReport::default()
         };
-        assert!(matches!(
-            build_body(&input),
-            Err(LumenError::Blocked(message)) if message.contains("unplanned")
-        ));
+        assert!(build_body(&input).is_ok());
 
         input.scope_report = ScopeReport {
             unplanned_abstractions: vec!["src/plugin.rs".to_string()],
             ..ScopeReport::default()
         };
-        assert!(matches!(build_body(&input), Err(LumenError::Blocked(_))));
+        assert!(build_body(&input).is_ok());
 
         input.scope_report = ScopeReport {
             new_dependencies: vec!["Cargo.toml: rand = \"0.8\"".to_string()],
             ..ScopeReport::default()
         };
-        assert!(matches!(build_body(&input), Err(LumenError::Blocked(_))));
+        assert!(matches!(
+            build_body(&input),
+            Err(LumenError::Blocked(message)) if message.contains("unplanned")
+        ));
     }
 
     #[test]

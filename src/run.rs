@@ -1450,61 +1450,6 @@ fn run_issue_inner(
             return Err(err);
         }
         run.head_sha = store.get_run(run.id)?.and_then(|r| r.head_sha);
-        let base_sha = run.base_sha.clone().unwrap_or_default();
-        let head_sha = run.head_sha.clone().unwrap_or_default();
-        let high_risk = parse_json_vec(&repo.high_risk_paths, "high risk paths")?;
-        let report = merge::classify_diff(
-            ctx,
-            &run.repo,
-            &base_sha,
-            &head_sha,
-            &details.body,
-            &high_risk,
-            repo.max_auto_diff_lines.max(0) as u32,
-        )?;
-        let violation = !report.out_of_scope_new_files.is_empty()
-            || !report.unplanned_abstractions.is_empty()
-            || !report.new_dependencies.is_empty()
-            || !report.public_contract_changes.is_empty();
-        if violation {
-            let mut parts = Vec::new();
-            if !report.out_of_scope_new_files.is_empty() {
-                parts.push(format!(
-                    "new files outside scope: {}",
-                    report.out_of_scope_new_files.join(", ")
-                ));
-            }
-            if !report.unplanned_abstractions.is_empty() {
-                parts.push(format!(
-                    "unplanned abstractions: {}",
-                    report.unplanned_abstractions.join(", ")
-                ));
-            }
-            if !report.new_dependencies.is_empty() {
-                parts.push(format!(
-                    "unauthorized dependencies: {}",
-                    report.new_dependencies.join(", ")
-                ));
-            }
-            if !report.public_contract_changes.is_empty() {
-                parts.push(format!(
-                    "public contract changes: {}",
-                    report.public_contract_changes.join(", ")
-                ));
-            }
-            let reason = format!("scope violation: {}", parts.join("; "));
-            let question = Question {
-                summary: "The diff contains changes outside the task scope. Should I allow them in scope or remove them?".to_string(),
-                options: vec![
-                    "Allow in scope".to_string(),
-                    "Remove the change".to_string(),
-                    "Cancel".to_string(),
-                ],
-                recommended: 1,
-            };
-            block_flow(ctx, store, log, &run, &reason, &question)?;
-            return Ok(());
-        }
         store.set_run_phase(run.id, PHASE_PR)?;
         run.phase = PHASE_PR.to_string();
     }
@@ -1989,7 +1934,7 @@ sys.exit(0)
     }
 
     #[test]
-    fn out_of_scope_new_file_blocks_with_question() {
+    fn out_of_scope_new_file_is_left_to_reviewer() {
         let action = "mkdir -p other; printf 'x\\n' > other/file.txt; git add -A; git commit -q -m 'Out of scope'";
         let fix = setup(
             &valid_body(true),
@@ -2000,10 +1945,10 @@ sys.exit(0)
         );
         run_issue(&fix.ctx, fix.run_id).unwrap();
         let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
-        assert_eq!(run.phase, "blocked");
-        assert!(run.blocked_reason.unwrap().contains("scope violation"));
+        assert_eq!(run.phase, "done");
+        assert!(run.blocked_reason.is_none());
         let log = fs::read_to_string(fix.ctx.log_path(fix.run_id)).unwrap();
-        assert!(log.contains("question:"));
+        assert!(!log.contains("scope violation"));
     }
 
     #[test]

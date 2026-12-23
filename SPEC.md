@@ -365,8 +365,8 @@ Rules:
 - The agent may commit locally. The worker owns git operations that touch the
   remote, PR creation, labels, and merge.
 - The worker checks that the worktree is clean and has commits before opening a
-  PR. A scope or design violation from `merge.rs::classify_diff` (section 11)
-  stops as `blocked` or goes to human review.
+  PR. The scope report from `merge.rs::classify_diff` (section 11) is reviewer
+  evidence and does not block the run mechanically.
 
 ### Phase 3: PR Description and Open
 
@@ -533,16 +533,18 @@ The task scope comes from the issue's optional files or areas bullet. If the
 issue has none, any new module or file outside the directories touched by the
 diff counts as out of scope.
 
+Scope fields in the report (new files outside scope, public contract changes,
+and unplanned abstractions) are evidence for the reviewer. Do not block a run
+mechanically on them. The reviewer reports real scope or design gaps as
+findings.
+
 Require human approval before merge when the report shows any of these:
 
 - authentication, authorization, sessions, secrets, crypto, or OIDC;
 - database migrations or destructive data changes;
 - CI workflows, release scripts, deployment config, or dependency lockfiles
   with new dependencies;
-- public API, CLI, or config contract changes;
-- any new dependency, new module or file outside the task scope, new
-  abstraction or framework, schema or migration change, or cross-module
-  refactor not explicitly authorized in the issue;
+- any new dependency not explicitly authorized in the issue;
 - a diff longer than `max_auto_diff_lines` (default 400);
 - fixed labels `security` or `human-review` on the issue.
 
@@ -734,7 +736,7 @@ Rules:
   with each command, exit code, phase transition, and nudge. stderr mirrors it
   for journald.
 - `merge.rs::classify_diff` is the one owner of scope and risk classification.
-  Phase 2, the PR body, the reviewer, and the risk gate consume its report.
+  The PR body, the reviewer, and the risk gate consume its report.
 - Tests use temporary directories and fake `git`/`gh` scripts on `PATH`. This
   tests the real process boundary without mocking Rust internals.
 
@@ -767,8 +769,9 @@ The MVP is done when all of these pass on a real repository:
     `merge.rs` without jumping through more than two modules.
 12. A vague issue ("fix papercuts", "clean up this area") stops as `blocked`
     with one question and does not open a PR.
-13. A task that needs a new dependency or new module not named in the issue
-    stops as `blocked` or goes to `human-review`, not straight to merge.
+13. A task that needs a new dependency not named in the issue stops as `blocked`
+    or goes to `human-review`, not straight to merge. Scope and public contract
+    concerns are reviewer findings.
 14. With `global_max_concurrent = 2` and repo A at 2 and repo B at 1, three
     eligible issues start together and no fourth starts until a slot frees.
     Two ticks racing at the same moment never exceed either limit.
