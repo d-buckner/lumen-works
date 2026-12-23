@@ -314,6 +314,9 @@ fn prune_after_run(
         if let Ok(path) = ctx.worktree_path(&run.repo, run.issue, run.id) {
             keep_paths.push(path);
         }
+        if let Ok(path) = merge::merge_worktree_path(ctx, &run.repo, run.id) {
+            keep_paths.push(path);
+        }
         keep_branches.push(run.branch.clone());
     }
     git::prune_stale(ctx, repo, &keep_paths, &keep_branches)
