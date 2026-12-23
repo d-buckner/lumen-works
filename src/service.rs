@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::write_jsonl_line;
 use crate::config::{
     ensure_private_dir, is_active_phase, parse_repo_name, Ctx, LABEL_BLOCKED, LABEL_HUMAN_REVIEW,
-    LABEL_READY, LABEL_REVIEW, LABEL_WORKING, PHASE_BLOCKED, SETTING_GLOBAL_MAX_CONCURRENT,
+    LABEL_REVIEW, LABEL_WORKING, PHASE_BLOCKED, SETTING_GLOBAL_MAX_CONCURRENT,
 };
 use crate::error::LumenError;
 use crate::git;
