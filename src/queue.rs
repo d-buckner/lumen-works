@@ -238,6 +238,12 @@ fn claim_ready_issues(
             store.delete_run(run_id)?;
             continue;
         }
+        if let Err(err) = store.supersede_blocked_runs(&repo.name, issue.number, now) {
+            eprintln!(
+                "could not supersede blocked runs for {}#{}: {err}",
+                repo.name, issue.number
+            );
+        }
         *repo_active.entry(repo.name.clone()).or_insert(0) += 1;
         global_active += 1;
         let summary = RunSummary {
@@ -969,6 +975,7 @@ exit 0
         assert_eq!(summary.branch, "lumen/issue-1-original-pr");
         let active = store.active_run("owner/a", 1).unwrap().unwrap();
         assert_eq!(active.branch, "lumen/issue-1-original-pr");
+        assert_eq!(store.get_run(blocked).unwrap().unwrap().phase, PHASE_DONE);
         assert!(store.active_run("owner/a", 2).unwrap().is_none());
         assert!(store.active_run("owner/a", 3).unwrap().is_none());
         assert_eq!(store.get_run(done).unwrap().unwrap().phase, PHASE_DONE);

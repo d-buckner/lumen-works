@@ -6,4 +6,4 @@ git pull --ff-only
 cargo build --release
 install -Dm755 target/release/lumen "$HOME/.local/bin/lumen"
 systemctl --user restart lumen.timer
-systemctl --user restart lumen.service
+systemctl --user start lumen.service
