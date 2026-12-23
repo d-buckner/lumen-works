@@ -1408,6 +1408,15 @@ fn run_issue_inner(
         let workdir = ctx.worktree_path(&run.repo, run.issue, run.id)?;
         if !workdir.exists() {
             if git::branch_exists(ctx, &run.repo, &run.branch)? {
+                let old_paths: Vec<std::path::PathBuf> = git::list_worktrees(ctx, &run.repo)?
+                    .into_iter()
+                    .filter(|wt| wt.branch.as_deref() == Some(run.branch.as_str()))
+                    .map(|wt| wt.path)
+                    .filter(|path| path != &workdir && path.starts_with(ctx.worktrees_dir()))
+                    .collect();
+                for path in old_paths {
+                    git::remove_worktree(ctx, &run.repo, &path)?;
+                }
                 git::worktree_add_existing(ctx, &run.repo, &run.branch, &workdir)?;
             } else {
                 git::worktree_add(ctx, &run.repo, &run.branch, &workdir, &repo.base_branch)?;
