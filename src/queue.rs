@@ -1,10 +1,15 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions, TryLockError};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::SigId;
 
 use crate::config::{
     ensure_private_dir, is_active_phase, Ctx, LABEL_BLOCKED, LABEL_WORKING, LEASE_SECS,
@@ -43,7 +48,38 @@ enum ClaimOutcome {
     AlreadyActive,
 }
 
+struct InterruptFlag {
+    flag: Arc<AtomicBool>,
+    ids: Vec<SigId>,
+}
+
+impl InterruptFlag {
+    fn register() -> Self {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut ids = Vec::new();
+        for signal in [SIGTERM, SIGINT] {
+            if let Ok(id) = signal_hook::flag::register(signal, Arc::clone(&flag)) {
+                ids.push(id);
+            }
+        }
+        Self { flag, ids }
+    }
+
+    fn is_set(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for InterruptFlag {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
 pub fn tick(ctx: &Ctx) -> Result<TickReport, LumenError> {
+    let interrupted = InterruptFlag::register();
     ctx.ensure_state_dir()?;
     ensure_private_dir(&ctx.locks_dir())?;
     let lock_path = ctx.scheduler_lock_path();
@@ -91,8 +127,14 @@ pub fn tick(ctx: &Ctx) -> Result<TickReport, LumenError> {
     let mut report = TickReport::default();
 
     prune_stale_work(ctx, &store, &repos)?;
+    if interrupted.is_set() {
+        return Ok(report);
+    }
     resume_stale_runs(ctx, &store, now, &mut report)?;
-    claim_ready_issues(ctx, &store, &repos, now, &mut report)?;
+    if interrupted.is_set() {
+        return Ok(report);
+    }
+    claim_ready_issues(ctx, &store, &repos, now, &mut report, &interrupted)?;
 
     Ok(report)
 }
@@ -160,6 +202,7 @@ fn claim_ready_issues(
     repos: &[Repo],
     now: i64,
     report: &mut TickReport,
+    interrupted: &InterruptFlag,
 ) -> Result<(), LumenError> {
     let mut candidates = Vec::new();
     for repo in repos {
@@ -202,6 +245,9 @@ fn claim_ready_issues(
     }
 
     for candidate in candidates {
+        if interrupted.is_set() {
+            break;
+        }
         let repo = candidate.repo;
         let issue = candidate.issue;
         if global_active >= global_max {
@@ -329,6 +375,7 @@ fn spawn_child(ctx: &Ctx, run_id: i64) -> Result<(), LumenError> {
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
+        .process_group(0)
         .spawn()
         .map(|_| ())
         .map_err(|e| {
