@@ -21,6 +21,7 @@ pub const DEFAULT_AGENT_COMMAND: &str = "pi";
 
 pub const LABEL_READY: &str = "ready";
 pub const LABEL_WORKING: &str = "working";
+pub const LABEL_REVIEW: &str = "review";
 pub const LABEL_BLOCKED: &str = "blocked";
 pub const LABEL_HUMAN_REVIEW: &str = "human-review";
 pub const LABEL_SECURITY: &str = "security";
@@ -240,6 +241,11 @@ mod tests {
         assert_eq!(LEASE_SECS, 300);
         assert_eq!(DEFAULT_GLOBAL_MAX_CONCURRENT, 1);
         assert_eq!(DEFAULT_AGENT_COMMAND, "pi");
+    }
+
+    #[test]
+    fn review_label_is_fixed() {
+        assert_eq!(LABEL_REVIEW, "review");
     }
 
     #[test]

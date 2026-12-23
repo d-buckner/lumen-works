@@ -1646,7 +1646,7 @@ pub struct RiskGateOutcome {
     pub blocked: bool,
 }
 
-fn label_removals_present(present: &[String], candidates: &[&str]) -> Vec<String> {
+pub(crate) fn label_removals_present(present: &[String], candidates: &[&str]) -> Vec<String> {
     let mut unique: Vec<String> = Vec::new();
     for candidate in candidates {
         if !unique.iter().any(|x| x.eq_ignore_ascii_case(candidate)) {
@@ -1752,6 +1752,7 @@ fn block_for_human_review(
     let ready_candidates = [repo.ready_label.as_str(), config::LABEL_READY];
     let mut remove_candidates: Vec<&str> = ready_candidates.to_vec();
     remove_candidates.push(config::LABEL_WORKING);
+    remove_candidates.push(config::LABEL_REVIEW);
     let remove = label_removals_present(issue_labels, &remove_candidates);
     let remove_refs: Vec<&str> = remove.iter().map(String::as_str).collect();
     let add = [config::LABEL_HUMAN_REVIEW, config::LABEL_BLOCKED];
@@ -1983,6 +1984,7 @@ pub fn closeout(
         repo.ready_label.as_str(),
         config::LABEL_READY,
         config::LABEL_WORKING,
+        config::LABEL_REVIEW,
         config::LABEL_BLOCKED,
     ];
     let remove = label_removals_present(&details.labels, &candidates);
@@ -3302,7 +3304,7 @@ mod tests {
     #[test]
     fn risk_gate_blocks_security_label_for_human_review() {
         let (tmp, ctx, store, run_id, script) = risk_gate_fixture(
-            &["working", "security"],
+            &["working", "review", "security"],
             &[("src/lib.rs", "pub fn base() {}\nfn helper() {}\n")],
             None,
         );
@@ -3316,7 +3318,9 @@ mod tests {
             .iter()
             .any(|reason| reason.contains("security")));
         assert_eq!(
-            _fake.count("issue edit 1 --add-label human-review,blocked --remove-label working"),
+            _fake.count(
+                "issue edit 1 --add-label human-review,blocked --remove-label working,review"
+            ),
             1
         );
         assert_eq!(_fake.count("issue create"), 0);
@@ -3583,6 +3587,7 @@ mod tests {
             "labels": [
                 { "name": "ready" },
                 { "name": "working" },
+                { "name": "review" },
                 { "name": "blocked" },
                 { "name": "human-review" }
             ],
@@ -3622,7 +3627,7 @@ mod tests {
                     "edit",
                     "1",
                     "--remove-label",
-                    "ready,working,blocked",
+                    "ready,working,review,blocked",
                     "--repo",
                     "o/r"
                 ]
