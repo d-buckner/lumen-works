@@ -781,6 +781,7 @@ fn handle_review_phase(
     let head = git::head_sha(&worktree)?;
     store.set_run_head_sha(run.id, &head)?;
     run.head_sha = Some(head.clone());
+    git::push_force_with_lease(&worktree, &run.branch, repo)?;
     let base = run
         .base_sha
         .clone()
