@@ -729,6 +729,55 @@ fn acceptance_11_unauthorized_new_dependency_blocks_not_merge() {
 }
 
 #[test]
+fn acceptance_11_out_of_scope_new_file_reported_to_reviewer_and_blocks_merge() {
+    let env = AcceptanceEnv::new();
+    env.setup_repo("o/r", &[]);
+    env.set_pi_config(|config| {
+        config["implement_actions"] = json!({
+            "1": {"path": "outside/new.txt", "content": "outside scope\n"}
+        });
+        let finding = json!({
+            "verdict": "findings",
+            "findings": [{
+                "severity": "major",
+                "path": "outside/new.txt",
+                "line": 1,
+                "note": "new file is outside the allowed scope",
+                "fix": "remove outside/new.txt"
+            }],
+            "question": null
+        });
+        config["review_plan"] = json!({"1": [finding.to_string(), finding.to_string()]});
+    });
+    env.add_issue("o/r", 1, "Add the widget", &contract_body(), &["ready"]);
+    assert!(env.run_tick().success());
+    let run = env.wait_for_issue_phase(1, "blocked", TIMEOUT);
+
+    let reviews = env.pi_prompts_for_role("review");
+    assert_eq!(reviews.len(), 2);
+    let prompt = reviews[0]["message"].as_str().unwrap();
+    assert!(
+        prompt.contains("Scope report:"),
+        "review prompt missing scope report"
+    );
+    assert!(
+        prompt.contains("\"out_of_scope_new_files\""),
+        "prompt missing out_of_scope_new_files:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("outside/new.txt"),
+        "prompt missing out-of-scope path:\n{prompt}"
+    );
+    assert_eq!(env.gh_calls_with_all(&["pr", "merge", "--squash"]), 0);
+    assert_eq!(all_prs(&env, "o/r").len(), 1);
+    assert_eq!(all_prs(&env, "o/r")[0]["state"], "OPEN");
+    assert!(run["blocked_reason"]
+        .as_str()
+        .unwrap()
+        .contains("review finding repeated"));
+}
+
+#[test]
 fn acceptance_12_repo_and_global_limits_under_racing_ticks() {
     let env = AcceptanceEnv::new();
     env.setup_repo("o/a", &["--max-concurrent", "2"]);

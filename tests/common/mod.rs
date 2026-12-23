@@ -466,15 +466,68 @@ def log_steer(line):
         record = {"type": "raw", "message": line}
     log_json("pi_steers.log", {"pid": os.getpid(), "record": record})
 
+class StdinLines:
+    def __init__(self):
+        self.fd = sys.stdin.fileno()
+        self.buffer = b""
+        self.eof = False
+
+    def _read(self):
+        data = os.read(self.fd, 4096)
+        if not data:
+            self.eof = True
+            return False
+        self.buffer += data
+        return True
+
+    def _pop_line(self):
+        index = self.buffer.find(b"\n")
+        if index == -1:
+            return None
+        line = self.buffer[:index + 1]
+        self.buffer = self.buffer[index + 1:]
+        return line.decode("utf-8", errors="replace")
+
+    def readline(self):
+        while True:
+            line = self._pop_line()
+            if line is not None:
+                return line
+            if self.eof:
+                if self.buffer:
+                    line = self.buffer.decode("utf-8", errors="replace")
+                    self.buffer = b""
+                    return line
+                return ""
+            self._read()
+
+    def wait_lines(self, timeout):
+        lines = []
+        if not self.eof and (not self.buffer or b"\n" not in self.buffer):
+            ready, _, _ = select.select([self.fd], [], [], timeout)
+            if not ready:
+                return lines
+            self._read()
+        while True:
+            line = self._pop_line()
+            if line is None:
+                break
+            lines.append(line)
+        if self.eof and self.buffer:
+            lines.append(self.buffer.decode("utf-8", errors="replace"))
+            self.buffer = b""
+        return lines
+
+reader = StdinLines()
+
 def wait_hold(issue, role):
     release = os.path.join(ROOT, "pi_release")
     next_event = 0.0
     while not os.path.exists(release):
-        ready, _, _ = select.select([sys.stdin], [], [], 0.03)
-        if ready:
-            line = sys.stdin.readline()
-            if line == "":
-                sys.exit(0)
+        lines = reader.wait_lines(0.03)
+        if reader.eof and not lines and not reader.buffer:
+            sys.exit(0)
+        for line in lines:
             if line.strip():
                 log_steer(line)
         now = time.time()
@@ -523,7 +576,10 @@ with open(os.path.join(ROOT, "pi_pid"), "w") as handle:
 
 last_text = ""
 
-for raw_line in sys.stdin:
+while True:
+    raw_line = reader.readline()
+    if raw_line == "":
+        break
     line = raw_line.strip()
     if not line:
         continue

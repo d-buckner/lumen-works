@@ -44,7 +44,7 @@ export LUMEN_STATE_DIR="$HOME/.local/state/lumen-acceptance"
 ## 3. Onboard the Repository
 
 ```sh
-timeout 120 lumen repo add OWNER/REPO --validate './validate.sh' --json
+timeout 120 lumen repo add OWNER/REPO --validate './validate.sh' --high-risk-path auth/ --json
 timeout 30 lumen doctor --json
 ```
 
@@ -146,13 +146,8 @@ one blocked question comment and one final result comment.
 
 ## 6. Test Human Review and High Risk
 
-Create one issue that touches a configured high risk path, or add the
-`security` label to a ready issue. The repository configuration must include
-the path:
-
-```sh
-timeout 30 lumen repo add OWNER/REPO --validate './validate.sh' --high-risk-path auth/ --json
-```
+Create one issue that touches the `auth/` high-risk path configured in step 3,
+or add the `security` label to a ready issue.
 
 Run one tick and wait for the run to stop. Confirm these results:
 
