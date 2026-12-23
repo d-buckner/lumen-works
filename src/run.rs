@@ -693,7 +693,7 @@ fn prepare_pr_body_for_run(
                 ],
                 recommended: 0,
             };
-            block_flow(ctx, store, log, run, &reason, &question)?;
+            block_flow(ctx, store, log, repo, run, &reason, &question)?;
             Ok(None)
         }
         Err(err) => Err(err),
