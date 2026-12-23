@@ -14,6 +14,13 @@ mod service;
 mod session;
 mod store;
 
+#[cfg(test)]
+pub mod test_support {
+    use std::sync::Mutex;
+
+    pub static PATH_LOCK: Mutex<()> = Mutex::new(());
+}
+
 use lexopt::prelude::*;
 
 const COMMANDS: &[(&str, &str)] = &[
