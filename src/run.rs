@@ -1941,13 +1941,7 @@ sys.exit(0)
 
     #[test]
     fn blocked_flow_removes_configured_ready_label() {
-        let fix = setup(
-            &valid_body(false),
-            "[]",
-            ":",
-            BLOCKED_RESULT,
-            false,
-        );
+        let fix = setup(&valid_body(false), "[]", ":", BLOCKED_RESULT, false);
         let issue_json_path = fix._tmp.path().join("bin/gh-state/issue.json");
         let mut issue_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&issue_json_path).unwrap()).unwrap();
