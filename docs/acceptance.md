@@ -116,12 +116,12 @@ Confirm these results:
   under `$LUMEN_STATE_DIR/worktrees`.
 - Both `for-each-ref` commands print no Lumen branches.
 
-## 5. Test a Blocked Issue
+## 5. Test a Thin Issue
 
-Create an issue with only a vague description, for example:
+Create an issue with only a vague description and no contract headings, for
+example:
 
 ```text
-## Problem
 fix papercuts
 ```
 
@@ -130,21 +130,19 @@ Add the `ready` label and run one tick:
 ```sh
 timeout 30 gh issue edit ISSUE --add-label ready --repo OWNER/REPO
 timeout 30 lumen run
-timeout 30 lumen logs ISSUE
 ```
 
-Confirm that the issue has one blocked comment with one plain reason and one
-question, the `blocked` label, and no pull request.
-
-Then update the issue body with the full task contract, add a human comment, and
-add the `ready` label again:
+Confirm that the worker does not block for missing contract sections. The run
+either opens one PR and completes, or stops with one blocked question that
+names a real design decision. If the run blocked, add a human comment, add
+the `ready` label again, and run one tick:
 
 ```sh
 timeout 30 gh issue edit ISSUE --add-label ready --repo OWNER/REPO
 timeout 30 lumen run
 ```
 
-Confirm that the new run completes and opens one PR. The issue must keep only
+Confirm that the new run resumes and finishes, and that the issue keeps only
 one blocked question comment and one final result comment.
 
 ## 6. Test Human Review and High Risk

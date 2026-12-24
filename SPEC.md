@@ -138,10 +138,10 @@ A `ready` issue must give the worker these facts:
 
 Optional: files or areas to touch, and allowed new files or symbols.
 
-If a task is missing the design, the expected behavior, or the acceptance
-criteria, the worker stops as `blocked` and asks for the missing part. It does
-not invent a design from a thin ticket such as "fix papercuts" or "clean up
-this area".
+These sections are guidance for the maintainer, not a gate. The worker never
+blocks because a heading is missing, and it works a thin ticket such as "fix
+papercuts" with whatever it has. It stops as `blocked` only when the work
+needs a real human decision, such as a design choice the issue does not make.
 
 ### 3.4 Product definition
 
@@ -221,6 +221,12 @@ the final state; there is no `done` label.
   Mark older blocked runs for the same issue as done so status shows only the
   current run.
 - Order: oldest `ready` issue first. Fill slots until both limits are reached.
+- Dependencies use GitHub's native issue dependencies (`blockedBy`). A `ready`
+  issue blocked by any issue that is not closed is skipped and stays `ready`.
+  It becomes claimable once every blocking issue is closed, so dependencies are
+  respected without a separate dependency store. If GitHub truncates the
+  `blockedBy` node list (`totalCount` exceeds the returned nodes), treat the
+  issue as blocked.
 - Merges are serialized per repository even when `repo.max_concurrent` is above
   1. Take a per-repo merge lock with `flock` before the merge gate. A second run
   waits, then re-checks its branch against the new base and re-runs checks.
@@ -787,8 +793,8 @@ The MVP is done when all of these pass on a real repository:
     when a human replies and adds `ready`.
 11. A reader can follow one issue from `queue.rs::tick` through `run.rs` to
     `merge.rs` without jumping through more than two modules.
-12. A vague issue ("fix papercuts", "clean up this area") stops as `blocked`
-    with one question and does not open a PR.
+12. A vague issue ("fix papercuts", "clean up this area") is still worked with
+    what it has; the worker does not block on missing contract headings.
 13. A task that needs a new dependency not named in the issue stops as `blocked`
     or goes to `human-review`, not straight to merge. Scope and public contract
     concerns are reviewer findings.

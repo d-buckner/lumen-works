@@ -654,7 +654,7 @@ fn acceptance_09_crash_resume_reuses_branch_and_pr_without_duplicates() {
 }
 
 #[test]
-fn acceptance_10_vague_issue_blocks_then_human_comment_and_ready_resumes() {
+fn acceptance_10_thin_issue_is_worked_without_contract_block() {
     let env = AcceptanceEnv::new();
     env.setup_repo("o/r", &[]);
     env.add_issue(
@@ -665,46 +665,20 @@ fn acceptance_10_vague_issue_blocks_then_human_comment_and_ready_resumes() {
         &["ready"],
     );
     assert!(env.run_tick().success());
-    let blocked = env.wait_for_issue_phase(1, "blocked", TIMEOUT);
-
-    assert_eq!(env.count_gh_calls("pr create"), 0);
-    assert!(all_prs(&env, "o/r").is_empty());
-    assert!(blocked["blocked_reason"]
-        .as_str()
-        .unwrap()
-        .contains("missing required contract"));
-    let comments = issue_comments(&env, "o/r", 1);
-    assert_eq!(comments.len(), 1);
-    let body = comments[0]["body"].as_str().unwrap();
-    assert!(body.contains(":blocked -->"));
-    assert!(body.contains("Options:"));
-    assert!(body.contains("missing required contract sections"));
-
-    env.set_issue_body("o/r", 1, &contract_body());
-    env.add_issue_comment("o/r", 1, "human", "I added the contract sections.");
-    env.add_issue_label("o/r", 1, "ready");
-    assert!(env.run_tick().success());
     env.wait_for_issue_phase(1, "done", TIMEOUT);
 
-    assert_eq!(env.runs().len(), 2);
+    assert_eq!(env.runs().len(), 1);
     assert_eq!(env.count_gh_calls("pr create"), 1);
     assert_eq!(env.gh_calls_with_all(&["pr", "merge", "--squash"]), 1);
     let comments = issue_comments(&env, "o/r", 1);
-    let blocked_count = comments
+    assert!(!comments
         .iter()
-        .filter(|comment| comment["body"].as_str().unwrap().contains(":blocked -->"))
-        .count();
+        .any(|comment| comment["body"].as_str().unwrap().contains(":blocked -->")));
     let final_count = comments
         .iter()
         .filter(|comment| comment["body"].as_str().unwrap().contains(":final -->"))
         .count();
-    let human_count = comments
-        .iter()
-        .filter(|comment| comment["user"]["login"] == "human")
-        .count();
-    assert_eq!(blocked_count, 1);
     assert_eq!(final_count, 1);
-    assert_eq!(human_count, 1);
 
     let (worktrees, local, remote) = env.list_leftover_lumen_state("o/r");
     assert!(worktrees.is_empty(), "worktrees left: {worktrees:?}");

@@ -37,14 +37,6 @@ pub struct CommandResult {
 }
 
 const MAX_LOG_OUTPUT_BYTES: usize = 4000;
-const REQUIRED_SECTIONS: [&str; 6] = [
-    "Problem",
-    "Expected behavior",
-    "Acceptance criteria",
-    "Decisions already made",
-    "Out of scope",
-    "Verification",
-];
 
 fn bounded(text: &str) -> String {
     if text.len() <= MAX_LOG_OUTPUT_BYTES {
@@ -118,14 +110,6 @@ pub fn run_shell(
         stdout,
         stderr,
     })
-}
-
-pub fn missing_contract_sections(body: &str) -> Vec<&'static str> {
-    REQUIRED_SECTIONS
-        .iter()
-        .copied()
-        .filter(|heading| merge::parse_issue_section(body, &[heading]).is_none())
-        .collect()
 }
 
 fn parse_json_vec(value: &Option<String>, what: &str) -> Result<Vec<String>, LumenError> {
@@ -1424,23 +1408,6 @@ fn run_issue_inner(
     if run.phase == PHASE_PREPARE {
         log.phase(PHASE_PREPARE);
         let details = github::issue_details(repo, run.issue)?;
-        let missing = missing_contract_sections(&details.body);
-        if !missing.is_empty() {
-            let reason = format!(
-                "issue is missing required contract sections: {}",
-                missing.join(", ")
-            );
-            let question = Question {
-                summary: format!(
-                    "Add the missing contract sections ({}) to the issue. Should I continue after you update it?",
-                    missing.join(", ")
-                ),
-                options: vec!["I will update the issue".to_string(), "Cancel".to_string()],
-                recommended: 0,
-            };
-            block_flow(ctx, store, log, repo, &run, &reason, &question)?;
-            return Ok(());
-        }
         let clone = ctx.repo_dir(&run.repo)?;
         let rules = rule_files(&clone);
         let plan = build_plan(&run.repo, run.issue, &details.body, repo, &rules);
@@ -1644,16 +1611,6 @@ mod tests {
         drop(monitor);
     }
 
-    #[test]
-    fn contract_check_lists_missing_sections() {
-        let body = "## Problem\nx\n## Expected behavior\ny\n";
-        let missing = missing_contract_sections(body);
-        assert!(missing.contains(&"Acceptance criteria"));
-        assert!(missing.contains(&"Verification"));
-        let full = "## Problem\nx\n## Expected behavior\ny\n## Acceptance criteria\nz\n## Decisions already made\nd\n## Out of scope\no\n## Verification\nv\n";
-        assert!(missing_contract_sections(full).is_empty());
-    }
-
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -1712,6 +1669,8 @@ mod tests {
         run_id: i64,
         _path: FakePath,
     }
+
+    const BLOCKED_RESULT: &str = "{\"status\":\"blocked\",\"reason\":\"needs a design decision\",\"question\":{\"summary\":\"Which library should I use?\",\"options\":[\"Existing helper\",\"Cancel\"],\"recommended\":0}}";
 
     fn valid_body(extra_scope: bool) -> String {
         let mut body = "## Problem\nMissing feature.\n\n## Expected behavior\nAdd it.\n\n## Acceptance criteria\n- It works.\n\n## Decisions already made\nUse std.\n\n## Out of scope\nNothing.\n\n## Verification\n- cargo test\n".to_string();
@@ -1981,57 +1940,8 @@ sys.exit(0)
     }
 
     #[test]
-    fn vague_issue_blocks_without_pr_and_cleans_up() {
-        let body = "## Problem\nfix papercuts\n";
-        let fix = setup(
-            body,
-            "[]",
-            ":",
-            "{\"status\":\"done\",\"summary\":\"ok\"}",
-            false,
-        );
-        let now = now_unix();
-        let other_branch = "lumen/issue-2-other";
-        let other_id = fix
-            .store
-            .insert_run("o/r", 2, other_branch, now + LEASE_SECS, now)
-            .unwrap();
-        let other_merge = crate::merge::merge_worktree_path(&fix.ctx, "o/r", other_id).unwrap();
-        let stale_merge = crate::merge::merge_worktree_path(&fix.ctx, "o/r", 99).unwrap();
-        git::worktree_add_detached(&fix.ctx, "o/r", &other_merge, "main").unwrap();
-        git::worktree_add_detached(&fix.ctx, "o/r", &stale_merge, "main").unwrap();
-
-        run_issue(&fix.ctx, fix.run_id).unwrap();
-        let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
-        assert_eq!(run.phase, "blocked");
-        assert!(run
-            .blocked_reason
-            .unwrap()
-            .contains("missing required contract"));
-        let gh = fs::read_to_string(&fix.gh_log).unwrap();
-        assert!(gh.contains("issue edit 1 --add-label blocked --repo o/r"));
-        assert!(gh.contains("--method POST"));
-        assert!(!gh.contains("pr create"));
-        let branch = git::branch_name(1, "Add the feature");
-        assert!(!git::branch_exists(&fix.ctx, "o/r", &branch).unwrap());
-        assert!(!fix
-            .ctx
-            .worktree_path("o/r", 1, fix.run_id)
-            .unwrap()
-            .exists());
-        assert!(other_merge.exists());
-        assert!(!stale_merge.exists());
-    }
-
-    #[test]
     fn blocked_flow_removes_configured_ready_label() {
-        let fix = setup(
-            "## Problem\nx\n",
-            "[]",
-            ":",
-            "{\"status\":\"done\",\"summary\":\"ok\"}",
-            false,
-        );
+        let fix = setup(&valid_body(false), "[]", ":", BLOCKED_RESULT, false);
         let issue_json_path = fix._tmp.path().join("bin/gh-state/issue.json");
         let mut issue_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&issue_json_path).unwrap()).unwrap();
@@ -2064,7 +1974,6 @@ sys.exit(0)
 
     #[test]
     fn blocked_comment_updates_existing_marker_instead_of_posting_again() {
-        let body = "## Problem\nx\n";
         let existing = serde_json::json!([{
             "id": "77",
             "user": {"login": "lumen"},
@@ -2072,13 +1981,7 @@ sys.exit(0)
             "created_at": "2026-01-01T00:00:00Z"
         }])
         .to_string();
-        let fix = setup(
-            body,
-            &existing,
-            ":",
-            "{\"status\":\"done\",\"summary\":\"ok\"}",
-            false,
-        );
+        let fix = setup(&valid_body(false), &existing, ":", BLOCKED_RESULT, false);
         run_issue(&fix.ctx, fix.run_id).unwrap();
         let gh = fs::read_to_string(&fix.gh_log).unwrap();
         assert!(gh.contains("--method PATCH"));

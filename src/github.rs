@@ -217,7 +217,7 @@ pub fn list_ready_issues(repo: &Repo, label: &str) -> Result<Vec<ReadyIssue>, Lu
             "--limit",
             &limit,
             "--json",
-            "number,title,labels,createdAt",
+            "number,title,labels,createdAt,blockedBy",
         ],
         Some(repo),
     )?;
@@ -245,6 +245,9 @@ pub fn list_ready_issues(repo: &Repo, label: &str) -> Result<Vec<ReadyIssue>, Lu
     }
     let mut issues = Vec::new();
     for issue in raw {
+        if blocked_by_open_issue(&issue.blocked_by) {
+            continue;
+        }
         if !label_applied_by_trusted_actor(repo, issue.number, label, &trusted_logins)? {
             continue;
         }
@@ -641,6 +644,31 @@ struct RawReadyIssue {
     labels: Vec<RawLabel>,
     #[serde(rename = "createdAt")]
     created_at: String,
+    #[serde(rename = "blockedBy", default)]
+    blocked_by: RawBlockedBy,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawBlockedBy {
+    #[serde(default)]
+    nodes: Vec<RawBlockedByNode>,
+    #[serde(rename = "totalCount", default)]
+    total_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBlockedByNode {
+    #[serde(default)]
+    state: String,
+}
+
+// GitHub caps blockedBy nodes; a truncated list could hide an open blocker.
+fn blocked_by_open_issue(blocked_by: &RawBlockedBy) -> bool {
+    blocked_by.total_count > blocked_by.nodes.len()
+        || blocked_by
+            .nodes
+            .iter()
+            .any(|node| !node.state.eq_ignore_ascii_case("CLOSED"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -990,7 +1018,7 @@ esac
                 "--limit",
                 "1000",
                 "--json",
-                "number,title,labels,createdAt",
+                "number,title,labels,createdAt,blockedBy",
                 "--repo",
                 "owner/name"
             ]
@@ -1023,6 +1051,20 @@ esac
         let issues = list_ready_issues(&repo("owner/name"), "ready").unwrap();
         let numbers: Vec<i64> = issues.iter().map(|issue| issue.number).collect();
         assert_eq!(numbers, vec![12, 15]);
+    }
+
+    #[test]
+    fn list_ready_issues_skips_issues_blocked_by_open_dependency() {
+        let body = r#"case "$*" in
+  *"api user"*) printf '%s' '{"login":"owner"}' ;;
+  *"/events"*) printf '%s' '[[{"event":"labeled","label":{"name":"ready"},"actor":{"login":"owner"}}]]' ;;
+  *) printf '%s' '[{"number":12,"title":"Open blocker","labels":[{"name":"ready"}],"createdAt":"2024-01-01T00:00:01Z","blockedBy":{"nodes":[{"number":10,"state":"OPEN"}],"totalCount":1}},{"number":13,"title":"Closed blocker","labels":[{"name":"ready"}],"createdAt":"2024-01-01T00:00:02Z","blockedBy":{"nodes":[{"number":10,"state":"CLOSED"}],"totalCount":1}},{"number":14,"title":"No blocker","labels":[{"name":"ready"}],"createdAt":"2024-01-01T00:00:03Z","blockedBy":{"nodes":[],"totalCount":0}},{"number":15,"title":"Truncated blockers","labels":[{"name":"ready"}],"createdAt":"2024-01-01T00:00:04Z","blockedBy":{"nodes":[{"number":11,"state":"CLOSED"}],"totalCount":51}}]' ;;
+esac
+"#;
+        let _fake = FakeGh::new(body);
+        let issues = list_ready_issues(&repo("owner/name"), "ready").unwrap();
+        let numbers: Vec<i64> = issues.iter().map(|issue| issue.number).collect();
+        assert_eq!(numbers, vec![13, 14]);
     }
 
     #[test]
