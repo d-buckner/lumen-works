@@ -48,6 +48,19 @@ fi
 if [ "$1" = "label" ] && [ "$2" = "create" ]; then
   exit 0
 fi
+if [ "$1" = "api" ]; then
+  if [ "$2" = "user" ]; then
+    printf '{"login":"maintainer"}\n'
+    exit 0
+  fi
+  case "$2" in
+    */events*)
+      owner=$(printf '%s' "$2" | cut -d/ -f2)
+      printf '[[{"event":"labeled","label":{"name":"ready"},"actor":{"login":"%s"}},{"event":"labeled","label":{"name":"go"},"actor":{"login":"%s"}}]]\n' "$owner" "$owner"
+      exit 0
+      ;;
+  esac
+fi
 if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
   f="$root/issues-$key.json"
   if [ -f "$f" ]; then cat "$f"; else printf '[]\n'; fi

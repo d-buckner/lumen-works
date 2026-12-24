@@ -3,6 +3,7 @@ use std::process::Command;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::error::{CommandOutput, LumenError};
 use crate::store::Repo;
@@ -226,15 +227,80 @@ pub fn list_ready_issues(repo: &Repo, label: &str) -> Result<Vec<ReadyIssue>, Lu
             "gh issue list returned {ISSUE_LIST_LIMIT} issues; the ready queue may be incomplete"
         )));
     }
-    Ok(raw
-        .into_iter()
-        .map(|issue| ReadyIssue {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut trusted_logins = vec![repo
+        .name
+        .split_once('/')
+        .map(|(owner, _)| owner.to_string())
+        .unwrap_or_default()];
+    if let Some(login) = authenticated_login(repo)? {
+        if !trusted_logins
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&login))
+        {
+            trusted_logins.push(login);
+        }
+    }
+    let mut issues = Vec::new();
+    for issue in raw {
+        if !label_applied_by_trusted_actor(repo, issue.number, label, &trusted_logins)? {
+            continue;
+        }
+        issues.push(ReadyIssue {
             number: issue.number,
             title: issue.title,
             labels: issue.labels.into_iter().map(|label| label.name).collect(),
             created_at: issue.created_at,
+        });
+    }
+    Ok(issues)
+}
+
+fn authenticated_login(repo: &Repo) -> Result<Option<String>, LumenError> {
+    let out = gh_raw_ok(&["api", "user"], Some(repo))?;
+    let value: Value = parse_json("gh api user", &out.stdout)?;
+    Ok(value
+        .get("login")
+        .and_then(Value::as_str)
+        .map(str::to_string))
+}
+
+fn label_applied_by_trusted_actor(
+    repo: &Repo,
+    number: i64,
+    label: &str,
+    trusted_logins: &[String],
+) -> Result<bool, LumenError> {
+    let endpoint = format!("repos/{}/issues/{number}/events?per_page=100", repo.name);
+    let out = gh_raw_ok(&["api", &endpoint, "--paginate", "--slurp"], Some(repo))?;
+    let pages: Vec<Vec<RawIssueEvent>> = parse_json("gh api issue events", &out.stdout)?;
+    let latest = pages
+        .into_iter()
+        .flatten()
+        .filter(|event| {
+            event
+                .label
+                .as_ref()
+                .is_some_and(|event_label| event_label.name.eq_ignore_ascii_case(label))
         })
-        .collect())
+        .filter(|event| matches!(event.event.as_deref(), Some("labeled") | Some("unlabeled")))
+        .last();
+    let Some(event) = latest else {
+        return Ok(false);
+    };
+    if event.event.as_deref() != Some("labeled") {
+        return Ok(false);
+    }
+    let actor = event
+        .actor
+        .as_ref()
+        .and_then(|actor| actor.login.as_deref())
+        .unwrap_or("");
+    Ok(trusted_logins
+        .iter()
+        .any(|login| login.eq_ignore_ascii_case(actor)))
 }
 
 pub fn issue_details(repo: &Repo, number: i64) -> Result<IssueDetails, LumenError> {
@@ -578,6 +644,15 @@ struct RawReadyIssue {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawIssueEvent {
+    event: Option<String>,
+    #[serde(default)]
+    label: Option<RawLabel>,
+    #[serde(default)]
+    actor: Option<RawLogin>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawIssueDetails {
     title: String,
     #[serde(default, deserialize_with = "null_to_empty")]
@@ -885,7 +960,11 @@ mod tests {
 
     #[test]
     fn list_ready_issues_parses_fields_and_sets_high_limit() {
-        let body = r#"printf '%s' '[{"number":12,"title":"Fix bug","labels":[{"name":"ready"},{"name":"security"}],"createdAt":"2024-01-02T03:04:05Z"}]'
+        let body = r#"case "$*" in
+  *"api user"*) printf '%s' '{"login":"owner"}' ;;
+  *"/events"*) printf '%s' '[[{"event":"labeled","label":{"name":"ready"},"actor":{"login":"owner"}}]]' ;;
+  *) printf '%s' '[{"number":12,"title":"Fix bug","labels":[{"name":"ready"},{"name":"security"}],"createdAt":"2024-01-02T03:04:05Z"}]' ;;
+esac
 "#;
         let fake = FakeGh::new(body);
         let issues = list_ready_issues(&repo("owner/name"), "ready").unwrap();
@@ -898,8 +977,9 @@ mod tests {
                 created_at: "2024-01-02T03:04:05Z".to_string(),
             }]
         );
+        let calls = fake.calls();
         assert_eq!(
-            fake.only_call(),
+            calls[0],
             vec![
                 "issue",
                 "list",
@@ -915,6 +995,34 @@ mod tests {
                 "owner/name"
             ]
         );
+        assert_eq!(calls[1], vec!["api", "user"]);
+        assert_eq!(
+            calls[2],
+            vec![
+                "api",
+                "repos/owner/name/issues/12/events?per_page=100",
+                "--paginate",
+                "--slurp"
+            ]
+        );
+    }
+
+    #[test]
+    fn list_ready_issues_requires_trusted_ready_label_actor() {
+        let body = r#"case "$*" in
+  *"api user"*) printf '%s' '{"login":"maintainer"}' ;;
+  *"issues/12/events"*) printf '%s' '[[{"event":"labeled","label":{"name":"ready"},"actor":{"login":"owner"}}]]' ;;
+  *"issues/13/events"*) printf '%s' '[[{"event":"labeled","label":{"name":"ready"},"actor":{"login":"attacker"}}]]' ;;
+  *"issues/14/events"*) printf '%s' '[[{"event":"labeled","label":{"name":"ready"},"actor":{"login":"owner"}},{"event":"unlabeled","label":{"name":"ready"},"actor":{"login":"attacker"}}]]' ;;
+  *"issues/15/events"*) printf '%s' '[[{"event":"labeled","label":{"name":"ready"},"actor":{"login":"maintainer"}}]]' ;;
+  *"issues/16/events"*) printf '%s' '[[{"event":"labeled","label":{"name":"other"},"actor":{"login":"owner"}}]]' ;;
+  *) printf '%s' '[{"number":12,"title":"One","labels":[{"name":"ready"}],"createdAt":"2024-01-01T00:00:01Z"},{"number":13,"title":"Two","labels":[{"name":"ready"}],"createdAt":"2024-01-01T00:00:02Z"},{"number":14,"title":"Three","labels":[{"name":"ready"}],"createdAt":"2024-01-01T00:00:03Z"},{"number":15,"title":"Four","labels":[{"name":"ready"}],"createdAt":"2024-01-01T00:00:04Z"},{"number":16,"title":"Five","labels":[{"name":"ready"}],"createdAt":"2024-01-01T00:00:05Z"}]' ;;
+esac
+"#;
+        let _fake = FakeGh::new(body);
+        let issues = list_ready_issues(&repo("owner/name"), "ready").unwrap();
+        let numbers: Vec<i64> = issues.iter().map(|issue| issue.number).collect();
+        assert_eq!(numbers, vec![12, 15]);
     }
 
     #[test]

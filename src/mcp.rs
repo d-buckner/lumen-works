@@ -497,6 +497,19 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
   fi
   exit 0
 fi
+if [ "$1" = "api" ]; then
+  if [ "$2" = "user" ]; then
+    printf '{"login":"maintainer"}\n'
+    exit 0
+  fi
+  case "$2" in
+    */events*)
+      owner=$(printf '%s' "$2" | cut -d/ -f2)
+      printf '[[{"event":"labeled","label":{"name":"ready"},"actor":{"login":"%s"}},{"event":"labeled","label":{"name":"go"},"actor":{"login":"%s"}}]]\n' "$owner" "$owner"
+      exit 0
+      ;;
+  esac
+fi
 if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
   if [ -f "$root/gh_issue_list_fail" ]; then
     printf 'issue list failed\n' >&2

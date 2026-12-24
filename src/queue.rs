@@ -447,6 +447,17 @@ case "$1 $2" in
       printf '[]'
     fi
     ;;
+  "api user")
+    printf '{{"login":"owner"}}'
+    ;;
+  "api repos"*)
+    case "$2" in
+      */events*)
+        owner=$(printf '%s' "$2" | cut -d/ -f2)
+        printf '[[{{"event":"labeled","label":{{"name":"ready"}},"actor":{{"login":"%s"}}}},{{"event":"labeled","label":{{"name":"go"}},"actor":{{"login":"%s"}}}}]]' "$owner" "$owner"
+        ;;
+    esac
+    ;;
   "pr list")
     if [ -f '{root}/prs/'"$key"'.json' ]; then
       cat '{root}/prs/'"$key"'.json'
