@@ -401,7 +401,7 @@ import time
 
 ROOT = "__ROOT__"
 GIT = "/usr/bin/git"
-PASS = json.dumps({"verdict": "pass", "findings": [], "question": None})
+PASS = json.dumps({"verdict": "pass", "summary": "Checked the change and tests pass.", "findings": [], "question": None})
 
 def log_json(name, payload):
     with open(os.path.join(ROOT, name), "a") as handle:

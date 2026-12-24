@@ -1871,7 +1871,7 @@ sys.exit(0)
     fn make_pi(dir: &Path, action: &str, result_json: &str, argv_log: &Path) -> PathBuf {
         let result_literal = serde_json::to_string(result_json).unwrap();
         let review_literal =
-            serde_json::to_string("{\"verdict\":\"pass\",\"findings\":[],\"question\":null}")
+            serde_json::to_string("{\"verdict\":\"pass\",\"summary\":\"Checked the change and tests pass.\",\"findings\":[],\"question\":null}")
                 .unwrap();
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nis_review=0\nresult='{}'\nreview='{}'\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*)\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{\"sessionId\":\"sess-1\",\"sessionFile\":\"/tmp/sess.jsonl\"}}}}\\n' \"$id\" ;;\n    *'\"type\":\"prompt\"'*)\n      case \"$line\" in\n        *'independent reviewer'*) is_review=1 ;;\n      esac\n      if printf '%s' \"$line\" | grep -q 'implementer for'; then\n        {action}\n      fi\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{}}}}\\n' \"$id\"\n      printf '{{\"type\":\"agent_settled\"}}\\n' ;;\n    *'\"type\":\"get_last_assistant_text\"'*)\n      if [ \"$is_review\" = \"1\" ]; then result=\"$review\"; fi\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{\"text\":%s}}}}\\n' \"$id\" \"$result\" ;;\n  esac\ndone\n",

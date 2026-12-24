@@ -143,8 +143,8 @@ fn acceptance_02_happy_delivery_complete_pr_body_and_command_counts() {
     let review_body = review_comments[0]["body"].as_str().unwrap();
     assert!(review_body.contains("Review verdict: pass"));
     assert!(review_body.contains("AI Generated"));
-    assert!(review_body.contains("Evidence:"));
-    assert!(!review_body.contains("Evidence: None"));
+    assert!(review_body.contains("Checked the change and tests pass."));
+    assert!(!review_body.contains("Evidence:"));
 
     assert_eq!(env.count_gh_calls("pr create"), 1);
     assert_eq!(env.gh_calls_with_all(&["pr", "merge", "--squash"]), 1);
@@ -399,8 +399,8 @@ fn acceptance_06_independent_review_sees_diff_and_scope_and_posts_one_comment() 
         .unwrap()
         .to_string();
     assert!(body.contains("Review verdict: pass"));
-    assert!(body.contains("Evidence:"));
-    assert!(!body.contains("Evidence: None"));
+    assert!(body.contains("Checked the change and tests pass."));
+    assert!(!body.contains("Evidence:"));
 }
 
 #[test]
@@ -409,6 +409,7 @@ fn acceptance_06_findings_trigger_fix_round_then_pass_posts_one_comment() {
     env.setup_repo("o/r", &[]);
     let finding = json!({
         "verdict": "findings",
+        "summary": "Found an issue.",
         "findings": [{
             "severity": "major",
             "path": "change.txt",
@@ -418,7 +419,7 @@ fn acceptance_06_findings_trigger_fix_round_then_pass_posts_one_comment() {
         }],
         "question": null
     });
-    let pass = json!({"verdict": "pass", "findings": [], "question": null});
+    let pass = json!({"verdict": "pass", "summary": "Checked the change and tests pass.", "findings": [], "question": null});
     env.set_pi_config(|config| {
         config["review_plan"] = json!({"1": [finding.to_string(), pass.to_string()]});
     });
@@ -449,6 +450,7 @@ fn acceptance_06_repeated_finding_blocks_without_merge() {
     env.setup_repo("o/r", &[]);
     let finding = json!({
         "verdict": "findings",
+        "summary": "Found an issue.",
         "findings": [{
             "severity": "major",
             "path": "change.txt",
@@ -749,6 +751,7 @@ fn acceptance_11_out_of_scope_new_file_reported_to_reviewer_and_blocks_merge() {
         });
         let finding = json!({
             "verdict": "findings",
+            "summary": "Found an issue.",
             "findings": [{
                 "severity": "major",
                 "path": "outside/new.txt",
