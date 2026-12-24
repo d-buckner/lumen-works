@@ -98,7 +98,7 @@ lumen doctor
 
 | Label | Meaning |
 |---|---|
-| `ready` | The issue is eligible for work. |
+| `ready` | The issue is eligible for work. Only picked up when the repo owner or the repo's authenticated `gh` account applied the label. |
 | `working` | One run owns the issue. |
 | `review` | The pull request is open and the run is in review. |
 | `blocked` | A human must answer a question or fix a prerequisite. |

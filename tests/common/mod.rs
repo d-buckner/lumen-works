@@ -302,6 +302,21 @@ def handle(args):
         raw_field = option(args, "--raw-field")
         body = raw_field[5:] if raw_field.startswith("body=") else raw_field
         named = option(args, "--field")
+        if endpoint == "user":
+            owner = repo.split("/", 1)[0] if repo else "unknown"
+            return 0, json.dumps({"login": owner}) + "\n", ""
+        if len(parts) >= 6 and parts[3] == "issues" and parts[5] == "events":
+            number = parts[4]
+            entry = get_repo(repo)
+            issue = entry["issues"].get(number)
+            if issue is None:
+                return 1, "", "issue not found\n"
+            actor = issue.get("label_actor") or repo.split("/", 1)[0]
+            events = [
+                {"event": "labeled", "label": {"name": label}, "actor": {"login": actor}}
+                for label in issue.get("labels", [])
+            ]
+            return 0, json.dumps([events]) + "\n", ""
         if "check-runs" in endpoint:
             sha = parts[5] if len(parts) > 5 else "unknown"
             entry = get_repo(repo)
@@ -1028,6 +1043,12 @@ impl AcceptanceEnv {
             if !labels.iter().any(|item| item.as_str() == Some(label)) {
                 labels.push(json!(label));
             }
+        });
+    }
+
+    pub fn set_issue_label_actor(&self, repo: &str, number: i64, actor: &str) {
+        self.update_gh_state(|state| {
+            state["repos"][repo]["issues"][number.to_string()]["label_actor"] = json!(actor);
         });
     }
 

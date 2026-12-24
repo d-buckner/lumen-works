@@ -115,7 +115,11 @@ Rules for the worker:
 The maintainer, optionally with a larger model, breaks work into digestible
 GitHub issues before labeling them `ready`. GitHub issues are the task API.
 Lumen has no separate planning mode, draft store, or task-creation command. It
-only reads issues labeled `ready` and executes them.
+only reads issues labeled `ready` and executes them. To stop an untrusted issue
+from running agent prompts locally, the latest event for the `ready` label must
+be a `labeled` event whose actor is the repository owner or the repository's
+authenticated `gh` account. Issues with any other or no label event are ignored
+and fail closed.
 
 The maintainer can use any tool or workflow to shape the tasks. Lumen only
 depends on the issue contract, not on how the issue was written. A repository
@@ -207,7 +211,8 @@ the final state; there is no `done` label.
   - `repo.max_concurrent` is one column per repository. Default 1.
 - Each tick runs in this order: resume stale active runs whose lease expired;
   count active runs globally and for the target repository; claim ready issues
-  whose repo and issue have no active run. Do the count and insert inside one
+  whose repo and issue have no active run and whose latest `ready` label event
+  was applied by the repository owner or authenticated `gh` account. Do the count and insert inside one
   `BEGIN IMMEDIATE` SQLite transaction so two ticks cannot exceed a limit. If a
   lowered limit leaves active runs above the limit, do not kill them; claim no
   new work until the count drops.

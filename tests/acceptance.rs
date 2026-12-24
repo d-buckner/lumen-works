@@ -1056,3 +1056,20 @@ fn acceptance_14_mcp_tools_parity_nudge_and_no_shell() {
     env.release_pi();
     env.wait_for_issue_phase(2, "done", TIMEOUT);
 }
+
+#[test]
+fn acceptance_15_ignores_ready_issue_labeled_by_non_owner() {
+    let env = AcceptanceEnv::new();
+    env.setup_repo("o/r", &[]);
+    env.add_issue("o/r", 1, "Untrusted task", &contract_body(), &["ready"]);
+    env.set_issue_label_actor("o/r", 1, "attacker");
+    assert!(env.run_tick().success());
+    assert!(env.latest_run_for_issue(1).is_none());
+    let (code, status) = env.run_json(&["status", "--json"]);
+    assert_eq!(code, 0);
+    assert!(
+        status["queue"].as_array().unwrap().is_empty(),
+        "untrusted issue shown in queue: {status}"
+    );
+    assert!(issue_comments(&env, "o/r", 1).is_empty());
+}
