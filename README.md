@@ -117,7 +117,7 @@ A `ready` issue must give the worker these facts:
 - Out of scope.
 - Verification.
 
-Optional sections name allowed files or areas and allowed new files or symbols. If the issue lacks the design, expected behavior, or acceptance criteria, the worker stops as `blocked` with one question.
+Optional sections name allowed files or areas and allowed new files or symbols. These sections are guidance, not a gate: the worker does not block on missing headings and works the issue with what it has. It stops as `blocked` only when it needs a real human decision.
 
 Example:
 
