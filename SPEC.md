@@ -396,8 +396,10 @@ body includes `Fixes #<number>` on its own line.
   the same finding repeats twice, stop and ask a human.
 - Re-run repository validation after fixes and update the PR body so it
   matches the final head.
-- Post one review summary comment with the verdict and evidence. Keep findings
-  short. Do not post a comment for every internal step.
+- Post one review summary comment with the verdict, a plain-language reviewer
+  summary, and findings. Do not dump CI checks or raw commands in the visible
+  comment; keep full evidence in the hidden marker and local logs. Do not post
+  a comment for every internal step.
 
 ### Phase 5: Merge Gate
 
@@ -498,12 +500,15 @@ The module rejects any body that still contains template placeholder patterns.
 
 - The reviewer is a fresh agent session with no implementer history.
 - The reviewer prompt requires one JSON object on the final line:
-  `{"verdict":"pass|findings|human_question","findings":[{"severity":"blocker|major|minor","path":"...","line":0,"note":"...","fix":"..."}],"question":{"summary":"...","options":["..."],"recommended":0}}`.
-  `findings` may be empty and `question` is null unless the verdict is
-  `human_question`. Any parse failure is a `blocked` failure, never a pass.
+  `{"verdict":"pass|findings|human_question","summary":"...","findings":[{"severity":"blocker|major|minor","path":"...","line":0,"note":"...","fix":"..."}],"question":{"summary":"...","options":["..."],"recommended":0}}`.
+  `summary` is a short plain-language code review for a human: what the change
+  does, what the reviewer checked, and any residual risk. `findings` may be
+  empty and `question` is null unless the verdict is `human_question`. Any
+  parse failure is a `blocked` failure, never a pass.
 - Because one GitHub identity cannot formally approve its own PR, record the
   verdict in a structured PR comment with a hidden marker and a short visible
-  summary. Optionally support a second review identity when configured.
+  summary. Do not repeat CI check results in the visible comment; CI already
+  reports them. Optionally support a second review identity when configured.
 - The reviewer must cite evidence for a pass: commands run and key checks.
 - Review focuses on correctness, security, data loss, scope, and architectural
   conformance. Do not ask for style churn.

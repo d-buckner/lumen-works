@@ -19,7 +19,6 @@ use crate::store::Repo;
 use crate::store::Store;
 
 pub const INVALID_VERDICT_REASON: &str = "reviewer returned an invalid verdict";
-const MAX_VISIBLE_EVIDENCE_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,6 +85,7 @@ impl ReviewQuestion {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewVerdict {
     pub verdict: Verdict,
+    pub summary: String,
     pub findings: Vec<Finding>,
     pub question: Option<ReviewQuestion>,
 }
@@ -163,7 +163,8 @@ A design gap is a finding, not a style note. Do not request style churn.\n\
 Run the checks you need to prove behavior. Run every blocking shell command under `timeout`. \
 Your commands are collected as evidence. A pass requires evidence: at least one command or check.\n\
 Return one final line that is one JSON object with this exact schema:\n\
-{{\"verdict\":\"pass|findings|human_question\",\"findings\":[{{\"severity\":\"blocker|major|minor\",\"path\":\"...\",\"line\":0,\"note\":\"...\",\"fix\":\"...\"}}],\"question\":{{\"summary\":\"...\",\"options\":[\"...\"],\"recommended\":0}}}}\n\
+{{\"verdict\":\"pass|findings|human_question\",\"summary\":\"...\",\"findings\":[{{\"severity\":\"blocker|major|minor\",\"path\":\"...\",\"line\":0,\"note\":\"...\",\"fix\":\"...\"}}],\"question\":{{\"summary\":\"...\",\"options\":[\"...\"],\"recommended\":0}}}}\n\
+`summary` is the plain-language code review a human reads: what the change does, what you checked yourself, and any residual risk. Keep it 1 to 3 sentences; do not paste raw commands.\n\
 `findings` may be empty. `question` must be null unless the verdict is `human_question`; when present, give 1 to 4 options and a zero-based `recommended` index.\n\
 \n\
 Issue title: {}\n\
@@ -234,6 +235,7 @@ fn parse_verdict_detail(final_text: &str) -> Result<ReviewVerdict, String> {
         Some(other) => return Err(format!("unknown reviewer verdict '{other}'")),
         None => return Err("verdict has no string verdict field".to_string()),
     };
+    let summary = required_string_field(object, "summary")?.to_string();
     let finding_values = object
         .get("findings")
         .and_then(Value::as_array)
@@ -260,6 +262,7 @@ fn parse_verdict_detail(final_text: &str) -> Result<ReviewVerdict, String> {
     }
     Ok(ReviewVerdict {
         verdict,
+        summary,
         findings,
         question,
     })
@@ -547,30 +550,35 @@ pub fn render_summary_comment(payload: &ReviewSummary) -> Result<String, LumenEr
 
     let mut out = String::new();
     out.push_str(&format!(
-        "Review verdict: {}\nAI Generated\n\n",
-        payload.verdict.verdict.as_str()
+        "Review verdict: {}\nAI Generated\n\n{}\n\n",
+        payload.verdict.verdict.as_str(),
+        single_line(&payload.verdict.summary)
     ));
-    let visible_evidence: Vec<String> = payload
-        .evidence
-        .iter()
-        .filter_map(|item| visible_evidence_bullet(item))
-        .collect();
-    if visible_evidence.is_empty() {
-        out.push_str("Evidence: None\n\n");
-    } else {
-        out.push_str("Evidence:\n");
-        for bullet in &visible_evidence {
-            out.push_str(&format!("{bullet}\n"));
-        }
-        out.push('\n');
-    }
     if payload.verdict.findings.is_empty() {
         out.push_str("Findings: None\n");
     } else {
-        out.push_str(&format!("Findings: {}\n", payload.verdict.findings.len()));
+        out.push_str("Findings:\n");
+        for finding in &payload.verdict.findings {
+            out.push_str(&format!(
+                "- [{}] {}:{} - {}. Fix: {}\n",
+                finding.severity.as_str(),
+                finding.path,
+                finding.line,
+                single_line(&finding.note),
+                single_line(&finding.fix)
+            ));
+        }
     }
     if let Some(question) = &payload.verdict.question {
         out.push_str(&format!("\nQuestion: {}\n", single_line(&question.summary)));
+        for (index, option) in question.options.iter().enumerate() {
+            let marker = if index == question.recommended {
+                " (recommended)"
+            } else {
+                ""
+            };
+            out.push_str(&format!("- {}{marker}\n", single_line(option)));
+        }
     }
     out.push('\n');
     out.push_str(&marker_line(payload)?);
@@ -582,12 +590,14 @@ fn marker_line(payload: &ReviewSummary) -> Result<String, LumenError> {
     #[derive(Serialize)]
     struct MarkerPayload<'a> {
         verdict: &'a Verdict,
+        summary: &'a str,
         findings: &'a [Finding],
         question: &'a Option<ReviewQuestion>,
         evidence: &'a [String],
     }
     let marker = MarkerPayload {
         verdict: &payload.verdict.verdict,
+        summary: &payload.verdict.summary,
         findings: &payload.verdict.findings,
         question: &payload.verdict.question,
         evidence: &payload.evidence,
@@ -645,45 +655,6 @@ fn normalize_identity_part(text: &str) -> String {
 
 fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn visible_evidence_bullet(item: &str) -> Option<String> {
-    let item = item.trim();
-    if item.is_empty() {
-        return None;
-    }
-    if let Some(exit_code) = worker_exit_code(item) {
-        if exit_code != 0 {
-            return None;
-        }
-    } else if is_pure_inspection_command(item) {
-        return None;
-    }
-    let collapsed = single_line(item);
-    let text = collapsed
-        .strip_prefix("- ")
-        .or_else(|| collapsed.strip_prefix("* "))
-        .unwrap_or(&collapsed)
-        .trim();
-    if text.is_empty() {
-        return None;
-    }
-    Some(truncate_chars(
-        &format!("- {text}"),
-        MAX_VISIBLE_EVIDENCE_CHARS,
-    ))
-}
-
-fn truncate_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    if max <= 3 {
-        return text.chars().take(max).collect();
-    }
-    let mut out: String = text.chars().take(max - 3).collect();
-    out.push_str("...");
-    out
 }
 
 fn worker_exit_code(item: &str) -> Option<i32> {
@@ -817,7 +788,7 @@ fn is_inspection_segment(segment: &str) -> bool {
     let first = clean_command_token(first);
     if matches!(
         first,
-        "pwd"
+        "cd" | "pwd"
             | "ls"
             | "cat"
             | "sed"
@@ -1261,7 +1232,9 @@ mod tests {
             "no new dependency, abstraction, module layout, public contract, or schema",
             "A design gap is a finding, not a style note",
             "Do not request style churn",
-            "{\"verdict\":\"pass|findings|human_question\",\"findings\":[{\"severity\":\"blocker|major|minor\",\"path\":\"...\",\"line\":0,\"note\":\"...\",\"fix\":\"...\"}],\"question\":{\"summary\":\"...\",\"options\":[\"...\"],\"recommended\":0}}",
+            "{\"verdict\":\"pass|findings|human_question\",\"summary\":\"...\",\"findings\":[{\"severity\":\"blocker|major|minor\",\"path\":\"...\",\"line\":0,\"note\":\"...\",\"fix\":\"...\"}],\"question\":{\"summary\":\"...\",\"options\":[\"...\"],\"recommended\":0}}",
+            "plain-language code review",
+            "do not paste raw commands",
             "1 to 4 options",
             "question` must be null unless",
         ] {
@@ -1274,15 +1247,16 @@ mod tests {
     #[test]
     fn parse_verdict_accepts_all_verdict_forms() {
         let pass = parse_verdict(
-            "Review done.\n{\"verdict\":\"pass\",\"findings\":[],\"question\":null}\n",
+            "Review done.\n{\"verdict\":\"pass\",\"summary\":\"Checked the change and tests pass.\",\"findings\":[],\"question\":null}\n",
         )
         .unwrap();
         assert_eq!(pass.verdict, Verdict::Pass);
+        assert_eq!(pass.summary, "Checked the change and tests pass.");
         assert!(pass.findings.is_empty());
         assert!(pass.question.is_none());
 
         let findings = parse_verdict(
-            r#"{"verdict":"findings","findings":[{"severity":"blocker","path":"src/a.rs","line":0,"note":"bad","fix":"fix it"},{"severity":"major","path":"src/b.rs","line":12,"note":"n2","fix":"f2"},{"severity":"minor","path":"src/c.rs","line":3,"note":"n3","fix":"f3"}],"question":null}"#,
+            r#"{"verdict":"findings","summary":"Found three issues.","findings":[{"severity":"blocker","path":"src/a.rs","line":0,"note":"bad","fix":"fix it"},{"severity":"major","path":"src/b.rs","line":12,"note":"n2","fix":"f2"},{"severity":"minor","path":"src/c.rs","line":3,"note":"n3","fix":"f3"}],"question":null}"#,
         )
         .unwrap();
         assert_eq!(findings.verdict, Verdict::Findings);
@@ -1294,12 +1268,14 @@ mod tests {
         assert_eq!(findings.findings[0].note, "bad");
         assert_eq!(findings.findings[0].fix, "fix it");
 
-        let empty_findings =
-            parse_verdict(r#"{"verdict":"findings","findings":[],"question":null}"#).unwrap();
+        let empty_findings = parse_verdict(
+            r#"{"verdict":"findings","summary":"Found an issue.","findings":[],"question":null}"#,
+        )
+        .unwrap();
         assert_eq!(empty_findings.verdict, Verdict::Findings);
 
         let human = parse_verdict(
-            r#"{"verdict":"human_question","findings":[],"question":{"summary":"Which way?","options":["A","B"],"recommended":1}}"#,
+            r#"{"verdict":"human_question","summary":"Need a human decision.","findings":[],"question":{"summary":"Which way?","options":["A","B"],"recommended":1}}"#,
         )
         .unwrap();
         assert_eq!(human.verdict, Verdict::HumanQuestion);
@@ -1313,14 +1289,14 @@ mod tests {
     #[test]
     fn parse_verdict_extracts_json_after_prose_or_fence() {
         let findings = parse_verdict(
-            "Reviewed the diff and tests. ```json {\"verdict\":\"findings\",\"findings\":[{\"severity\":\"major\",\"path\":\"src/lib.rs\",\"line\":2,\"note\":\"gap\",\"fix\":\"close it\"}],\"question\":null}",
+            "Reviewed the diff and tests. ```json {\"verdict\":\"findings\",\"summary\":\"Missing edge case.\",\"findings\":[{\"severity\":\"major\",\"path\":\"src/lib.rs\",\"line\":2,\"note\":\"gap\",\"fix\":\"close it\"}],\"question\":null}",
         )
         .unwrap();
         assert_eq!(findings.verdict, Verdict::Findings);
         assert_eq!(findings.findings.len(), 1);
 
         let pass = parse_verdict(
-            "All checks pass.\n\n```json\n{\n  \"verdict\": \"pass\",\n  \"findings\": [],\n  \"question\": null\n}\n```",
+            "All checks pass.\n\n```json\n{\n  \"verdict\": \"pass\",\n  \"summary\": \"Checked the change and tests pass.\",\n  \"findings\": [],\n  \"question\": null\n}\n```",
         )
         .unwrap();
         assert_eq!(pass.verdict, Verdict::Pass);
@@ -1332,8 +1308,10 @@ mod tests {
             String::new(),
             "not json".to_string(),
             "[]".to_string(),
-            r#"{"verdict":"maybe","findings":[],"question":null}"#.to_string(),
-            r#"{"verdict":"pass","question":null}"#.to_string(),
+            r#"{"verdict":"maybe","summary":"s","findings":[],"question":null}"#.to_string(),
+            r#"{"verdict":"pass","findings":[],"question":null}"#.to_string(),
+            r#"{"verdict":"pass","summary":" ","findings":[],"question":null}"#.to_string(),
+            r#"{"verdict":"pass","summary":"s","question":null}"#.to_string(),
             r#"{"verdict":"pass","findings":null,"question":null}"#.to_string(),
             r#"{"verdict":"pass","findings":[{"severity":"minor","path":"a","line":1,"note":"n","fix":"f"}],"question":null}"#.to_string(),
             r#"{"verdict":"findings","findings":[{"severity":"critical","path":"a","line":1,"note":"n","fix":"f"}],"question":null}"#.to_string(),
@@ -1365,12 +1343,14 @@ mod tests {
 
     #[test]
     fn pass_requires_evidence_and_invalid_verdict_block_matches_spec() {
-        let pass = parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap();
+        let pass = parse_verdict(r#"{"verdict":"pass","summary":"Checked the change and tests pass.","findings":[],"question":null}"#).unwrap();
         assert!(validate_verdict_evidence(&pass, &[]).is_err());
         assert!(validate_verdict_evidence(&pass, &["  ".to_string()]).is_err());
         validate_verdict_evidence(&pass, &["cargo test".to_string()]).unwrap();
-        let findings =
-            parse_verdict(r#"{"verdict":"findings","findings":[],"question":null}"#).unwrap();
+        let findings = parse_verdict(
+            r#"{"verdict":"findings","summary":"Found an issue.","findings":[],"question":null}"#,
+        )
+        .unwrap();
         validate_verdict_evidence(&findings, &[]).unwrap();
 
         let block = invalid_verdict_block();
@@ -1391,7 +1371,7 @@ mod tests {
         let fake = FakeGh::new("[]");
         let tmp = tempfile::tempdir().unwrap();
         let ctx = Ctx::with_state_dir(tmp.path());
-        let verdict = parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap();
+        let verdict = parse_verdict(r#"{"verdict":"pass","summary":"Checked the change and tests pass.","findings":[],"question":null}"#).unwrap();
         let payload = ReviewSummary {
             run_id: 7,
             head_sha: "abc123".to_string(),
@@ -1414,8 +1394,8 @@ mod tests {
         let body = calls[1][5].strip_prefix("body=").unwrap();
         let visible = body.split("<!-- lumen:review ").next().unwrap();
         assert!(visible.contains("Review verdict: pass"));
-        assert!(visible.contains("- cargo test"));
-        assert!(visible.contains("- reviewer: cargo test"));
+        assert!(visible.contains("Checked the change and tests pass."));
+        assert!(!visible.contains("cargo test"));
         assert!(visible.contains("Findings: None"));
         assert!(!visible.contains("run=7"));
 
@@ -1437,7 +1417,7 @@ mod tests {
         let fake = FakeGh::new("[]");
         let tmp = tempfile::tempdir().unwrap();
         let ctx = Ctx::with_state_dir(tmp.path());
-        let verdict = parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap();
+        let verdict = parse_verdict(r#"{"verdict":"pass","summary":"Checked the change and tests pass.","findings":[],"question":null}"#).unwrap();
         let payload = ReviewSummary {
             run_id: 7,
             head_sha: "abc123".to_string(),
@@ -1458,7 +1438,7 @@ mod tests {
         let old_payload = ReviewSummary {
             run_id: 7,
             head_sha: "oldsha".to_string(),
-            verdict: parse_verdict(r#"{"verdict":"findings","findings":[],"question":null}"#)
+            verdict: parse_verdict(r#"{"verdict":"findings","summary":"Found an issue.","findings":[],"question":null}"#)
                 .unwrap(),
             evidence: vec!["old check".to_string()],
         };
@@ -1473,7 +1453,7 @@ mod tests {
         let new_payload = ReviewSummary {
             run_id: 7,
             head_sha: "newsha".to_string(),
-            verdict: parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap(),
+            verdict: parse_verdict(r#"{"verdict":"pass","summary":"Checked the change and tests pass.","findings":[],"question":null}"#).unwrap(),
             evidence: vec!["cargo test".to_string()],
         };
         post_or_update_summary(&ctx, &test_repo("o/r"), 42, &new_payload).unwrap();
@@ -1503,7 +1483,7 @@ mod tests {
         let resumed_payload = ReviewSummary {
             run_id: 8,
             head_sha: "resumed".to_string(),
-            verdict: parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap(),
+            verdict: parse_verdict(r#"{"verdict":"pass","summary":"Checked the change and tests pass.","findings":[],"question":null}"#).unwrap(),
             evidence: vec!["cargo test".to_string()],
         };
         post_or_update_summary(&ctx, &test_repo("o/r"), 42, &resumed_payload).unwrap();
@@ -1520,7 +1500,7 @@ mod tests {
         let old_payload = ReviewSummary {
             run_id: 7,
             head_sha: "oldsha".to_string(),
-            verdict: parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap(),
+            verdict: parse_verdict(r#"{"verdict":"pass","summary":"Checked the change and tests pass.","findings":[],"question":null}"#).unwrap(),
             evidence: vec!["cargo test".to_string()],
         };
         let comments = serde_json::json!([{
@@ -1533,7 +1513,7 @@ mod tests {
         let payload = ReviewSummary {
             run_id: 7,
             head_sha: "newsha".to_string(),
-            verdict: parse_verdict(r#"{"verdict":"human_question","findings":[],"question":{"summary":"Pick one","options":["A","B"],"recommended":0}}"#).unwrap(),
+            verdict: parse_verdict(r#"{"verdict":"human_question","summary":"Need a human decision.","findings":[],"question":{"summary":"Pick one","options":["A","B"],"recommended":0}}"#).unwrap(),
             evidence: vec![],
         };
         post_or_update_summary(&ctx, &test_repo("o/r"), 42, &payload).unwrap();
@@ -1546,6 +1526,8 @@ mod tests {
         let visible = body.split("<!-- lumen:review ").next().unwrap();
         assert!(visible.contains("Review verdict: human_question"));
         assert!(visible.contains("Question: Pick one"));
+        assert!(visible.contains("- A (recommended)"));
+        assert!(visible.contains("- B\n"));
         let marker = body
             .lines()
             .find(|line| line.starts_with("<!-- lumen:review "))
@@ -1562,7 +1544,7 @@ mod tests {
             run_id: 7,
             head_sha: "abc".to_string(),
             verdict: parse_verdict(
-                r#"{"verdict":"findings","findings":[{"severity":"minor","path":"a","line":1,"note":"bad --> comment","fix":"f"}],"question":null}"#,
+                r#"{"verdict":"findings","summary":"Found an issue.","findings":[{"severity":"minor","path":"a","line":1,"note":"bad --> comment","fix":"f"}],"question":null}"#,
             )
             .unwrap(),
             evidence: vec![],
@@ -1572,20 +1554,26 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("<!-- lumen:review "))
             .unwrap();
+        let visible = body.split("<!-- lumen:review ").next().unwrap();
+        assert!(visible.contains("- [minor] a:1 - bad --> comment. Fix: f"));
         assert!(marker.contains("--\\u003e"));
         assert!(!marker.contains("--> comment"));
         assert!(marker.ends_with(" -->"));
     }
 
     #[test]
-    fn render_summary_comment_filters_evidence_and_keeps_marker_full() {
+    fn render_summary_comment_omits_raw_evidence_and_keeps_marker_full() {
         let full_evidence = vec![
             "cargo test\n   --all   -- --nocapture".to_string(),
             "pwd && ls -la".to_string(),
+            "cd /home/user/worktrees/repo && rg -n evidence src/review.rs".to_string(),
+            "cd /home/user/worktrees/repo && git status --short".to_string(),
+            "cd /home/user/worktrees/repo && sed -n '1,80p' src/review.rs".to_string(),
             "sed -n '1,80p' src/review.rs".to_string(),
             "grep -n evidence src/review.rs | head -20".to_string(),
             "git status --short".to_string(),
             "timeout 120 cargo test".to_string(),
+            "cd /home/user/worktrees/repo && timeout 120 cargo test --all".to_string(),
             "env PATH=/usr/local/go/bin:$PATH ./scripts/validate --tier pr".to_string(),
             "- `cargo test` -> exit code 127".to_string(),
             "- `echo test -> ok && cargo test` -> exit code 127".to_string(),
@@ -1593,7 +1581,7 @@ mod tests {
         let payload = ReviewSummary {
             run_id: 7,
             head_sha: "abc123".to_string(),
-            verdict: parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap(),
+            verdict: parse_verdict(r#"{"verdict":"pass","summary":"Checked the change and tests pass.","findings":[],"question":null}"#).unwrap(),
             evidence: full_evidence.clone(),
         };
         let body = render_summary_comment(&payload).unwrap();
@@ -1605,24 +1593,10 @@ mod tests {
                 .count(),
             1
         );
-        assert!(visible.starts_with("Review verdict: pass\nAI Generated\n"));
-        assert!(visible.contains("Evidence:\n"));
-        assert!(visible.contains("- cargo test --all -- --nocapture"));
-        assert!(visible.contains("- timeout 120 cargo test"));
-        assert!(visible.contains("- env PATH=/usr/local/go/bin:$PATH ./scripts/validate --tier pr"));
-        for excluded in [
-            "pwd",
-            "ls -la",
-            "sed -n",
-            "grep -n",
-            "git status",
-            "exit code 127",
-        ] {
-            assert!(
-                !visible.contains(excluded),
-                "{excluded} leaked into {visible}"
-            );
-        }
+        assert_eq!(
+            visible,
+            "Review verdict: pass\nAI Generated\n\nChecked the change and tests pass.\n\nFindings: None\n\n"
+        );
         let marker = body
             .lines()
             .find(|line| line.starts_with("<!-- lumen:review "))
@@ -1632,32 +1606,8 @@ mod tests {
     }
 
     #[test]
-    fn rendered_evidence_bullets_collapse_whitespace_and_truncate_to_120_chars() {
-        let long = format!("cargo test\n{}", "   word".repeat(40));
-        let payload = ReviewSummary {
-            run_id: 7,
-            head_sha: "abc123".to_string(),
-            verdict: parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap(),
-            evidence: vec![long],
-        };
-        let body = render_summary_comment(&payload).unwrap();
-        let visible = body.split("<!-- lumen:review ").next().unwrap();
-        let bullet = visible
-            .lines()
-            .find(|line| line.starts_with("- cargo test"))
-            .expect("evidence bullet");
-        assert!(
-            bullet.chars().count() <= 120,
-            "bullet is {} chars: {bullet}",
-            bullet.chars().count()
-        );
-        assert!(!bullet.contains("  "));
-        assert!(bullet.ends_with("..."));
-    }
-
-    #[test]
     fn pass_evidence_rejects_failed_worker_commands_and_inspection_commands() {
-        let pass = parse_verdict(r#"{"verdict":"pass","findings":[],"question":null}"#).unwrap();
+        let pass = parse_verdict(r#"{"verdict":"pass","summary":"Checked the change and tests pass.","findings":[],"question":null}"#).unwrap();
         let bad = vec![
             "- `cargo test` -> exit code 127".to_string(),
             "- `echo test -> ok && cargo test` -> exit code 127".to_string(),
@@ -1674,6 +1624,8 @@ mod tests {
             "git log --oneline -5".to_string(),
             "git show HEAD".to_string(),
             "pwd && ls -la".to_string(),
+            "cd /home/user/worktrees/repo && rg -n foo src/review.rs".to_string(),
+            "cd /home/user/worktrees/repo && git status --short".to_string(),
         ];
         assert!(validate_verdict_evidence(&pass, &bad).is_err());
         let payload = ReviewSummary {
@@ -1687,6 +1639,7 @@ mod tests {
             "- `cargo test` -> exit code 0".to_string(),
             "timeout 120 cargo test".to_string(),
             "env PATH=/usr/local/go/bin:$PATH cargo clippy --all-targets".to_string(),
+            "cd /home/user/worktrees/repo && cargo test".to_string(),
             "./scripts/validate --tier pr".to_string(),
         ] {
             validate_verdict_evidence(&pass, std::slice::from_ref(&good)).unwrap();
@@ -1700,7 +1653,7 @@ mod tests {
         fs::create_dir_all(&workdir).unwrap();
         let log = RunLog::open(ctx.log_path(run_id)).unwrap();
         let pi = FakePi::new(
-            r#"{"verdict":"pass","findings":[],"question":null}"#,
+            r#"{"verdict":"pass","summary":"Checked the change and tests pass.","findings":[],"question":null}"#,
             &["pwd", "ls -la", "cat src/review.rs"],
         );
         let config = session_config(&pi.script, &workdir, run_id, None);
@@ -1729,7 +1682,7 @@ mod tests {
         fs::create_dir_all(&workdir).unwrap();
         let log = RunLog::open(ctx.log_path(run_id)).unwrap();
         let pi = FakePi::new(
-            r#"{"verdict":"pass","findings":[],"question":null}"#,
+            r#"{"verdict":"pass","summary":"Checked the change and tests pass.","findings":[],"question":null}"#,
             &["cargo test"],
         );
         let config = session_config(&pi.script, &workdir, run_id, None);
@@ -1767,7 +1720,7 @@ mod tests {
         for (response, worker_verification, expected_log) in [
             ("not json", "", "invalid reviewer verdict"),
             (
-                r#"{"verdict":"pass","findings":[],"question":null}"#,
+                r#"{"verdict":"pass","summary":"Checked the change and tests pass.","findings":[],"question":null}"#,
                 "",
                 "pass verdict requires at least one command or check as evidence",
             ),
@@ -2008,7 +1961,7 @@ mod tests {
         fs::create_dir_all(&workdir).unwrap();
         let log = RunLog::open(ctx.log_path(run_id)).unwrap();
         let pi = FakePi::new(
-            r#"{"verdict":"pass","findings":[],"question":null}"#,
+            r#"{"verdict":"pass","summary":"Checked the change and tests pass.","findings":[],"question":null}"#,
             &["cargo test"],
         );
         let config = session_config(&pi.script, &workdir, run_id, Some("resume-me"));
