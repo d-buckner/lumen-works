@@ -202,14 +202,18 @@ the final state; there is no `done` label.
 - The scheduler is `lumen run`. It claims eligible issues and spawns one child
   process per run: `lumen run-issue <run_id>`. Each child owns one worktree and
   one agent session and renews its lease with a heartbeat.
-- An **active run** is one whose `phase` is not `done` or `blocked`. This one
-  definition is used by the unique index, the slot count, status, and resume.
-  `lease_until` only says whether the worker process is alive. A stale lease
-  still occupies its issue slot and counts toward limits.
+- An **active run** is one whose `phase` is not `done`, `blocked`, or
+  `ci_wait`. The unique index still treats `ci_wait` as unfinished so one issue
+  keeps one run. A parked `ci_wait` run releases its concurrency slot and merge
+  lock while the pull request waits for CI. `lease_until` only says whether the
+  worker process is alive; for `ci_wait` it records the CI wait deadline. A
+  stale lease still occupies its issue slot and counts toward limits.
 - Two limits:
   - `global_max_concurrent` is one setting for the whole worker. Default 1.
   - `repo.max_concurrent` is one column per repository. Default 1.
 - Each tick runs in this order: resume stale active runs whose lease expired;
+  resume parked `ci_wait` runs whose PR checks passed or failed (bounded by
+  slots; pending checks stay parked and a timed-out wait blocks for a human);
   count active runs globally and for the target repository; claim ready issues
   whose repo and issue have no active run and whose latest `ready` label event
   was applied by the repository owner or authenticated `gh` account. Do the count and insert inside one
@@ -277,7 +281,7 @@ CREATE TABLE runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   repo TEXT NOT NULL,
   issue INTEGER NOT NULL,
-  phase TEXT NOT NULL,            -- claim, prepare, implement, pr, review, merge, done, blocked
+  phase TEXT NOT NULL,            -- claim, prepare, implement, pr, review, merge, ci_wait, done, blocked
   branch TEXT NOT NULL,
   session_id TEXT,                -- current Pi session id
   base_sha TEXT,
@@ -427,6 +431,10 @@ Merge only when all conditions hold:
 - The risk gate allows automatic merge (section 8.3).
 - No other delivery is merging in the same repository. Serialize merges so
   checks on the merged tree cannot race.
+
+When the PR is reviewed and the required checks are still pending, park the
+run in `ci_wait` instead of holding a slot or the merge lock. A later tick
+resumes it when checks finish.
 
 Use squash merge by default. Delete the branch after merge. Wait for post-merge
 CI on the base branch. If it fails, pause the queue, open one fix issue or

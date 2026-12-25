@@ -16,8 +16,8 @@ use crate::agent::{
 use crate::config::{
     is_active_phase, Ctx, CHILD_TIMEOUT_SECS, COMMENT_MARKER_PREFIX, HEARTBEAT_SECS, LABEL_BLOCKED,
     LABEL_HUMAN_REVIEW, LABEL_READY, LABEL_REVIEW, LABEL_WORKING, LEASE_SECS, PHASE_BLOCKED,
-    PHASE_CLAIM, PHASE_DONE, PHASE_FIX, PHASE_IMPLEMENT, PHASE_MERGE, PHASE_PR, PHASE_PREPARE,
-    PHASE_REVIEW,
+    PHASE_CI_WAIT, PHASE_CLAIM, PHASE_DONE, PHASE_FIX, PHASE_IMPLEMENT, PHASE_MERGE, PHASE_PR,
+    PHASE_PREPARE, PHASE_REVIEW,
 };
 use crate::error::LumenError;
 use crate::git;
@@ -341,6 +341,36 @@ fn block_flow(
         prune_after_run(ctx, store, repo, run.id)?;
     }
     Ok(())
+}
+
+pub(crate) fn block_ci_timeout(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    pending: &[merge::CheckFailure],
+) -> Result<(), LumenError> {
+    let log = RunLog::open(ctx.log_path(run.id))?;
+    let keys: Vec<String> = pending.iter().map(|c| c.name.clone()).collect();
+    let question = Question {
+        summary: "PR checks did not finish before the deadline. Should I retry or take over?"
+            .to_string(),
+        options: vec![
+            "Retry".to_string(),
+            "Take over manually".to_string(),
+            "Cancel".to_string(),
+        ],
+        recommended: 0,
+    };
+    block_flow(
+        ctx,
+        store,
+        &log,
+        repo,
+        run,
+        &format!("PR checks timed out: {}", keys.join(", ")),
+        &question,
+    )
 }
 
 struct LeaseMonitor {
@@ -1223,10 +1253,22 @@ fn handle_merge_phase(
             return finish_gate_fix(ctx, store, repo, run, log, vec![finding]);
         }
     }
-    let deadline = now_unix() + CHILD_TIMEOUT_SECS as i64;
-    match merge::wait_for_pr_checks(log, repo, pr_number, deadline)? {
-        merge::PrCheckOutcome::Passed => {}
-        merge::PrCheckOutcome::Failed { checks } => {
+    match merge::check_pr_checks(repo, pr_number)? {
+        merge::PrCheckState::Passed => {
+            log.log(&format!("PR checks passed for PR #{pr_number}"));
+        }
+        merge::PrCheckState::Pending { pending } => {
+            let names: Vec<&str> = pending.iter().map(|c| c.name.as_str()).collect();
+            let deadline = now_unix() + CHILD_TIMEOUT_SECS as i64;
+            store.set_run_phase(run.id, PHASE_CI_WAIT)?;
+            store.set_run_lease(run.id, deadline)?;
+            log.log(&format!(
+                "parked in ci_wait while PR checks run for PR #{pr_number}: {}",
+                names.join(", ")
+            ));
+            return Ok(MergeStep::Done);
+        }
+        merge::PrCheckState::Failed { checks } => {
             let keys: Vec<String> = checks.iter().map(|c| c.name.clone()).collect();
             if failures.record(&keys) {
                 let question = Question {
@@ -1268,30 +1310,6 @@ fn handle_merge_phase(
                 return Ok(MergeStep::Done);
             }
             return finish_gate_fix(ctx, store, repo, run, log, vec![finding]);
-        }
-        merge::PrCheckOutcome::TimedOut { pending } => {
-            let keys: Vec<String> = pending.iter().map(|c| c.name.clone()).collect();
-            let question = Question {
-                summary:
-                    "PR checks did not finish before the deadline. Should I retry or take over?"
-                        .to_string(),
-                options: vec![
-                    "Retry".to_string(),
-                    "Take over manually".to_string(),
-                    "Cancel".to_string(),
-                ],
-                recommended: 0,
-            };
-            block_flow(
-                ctx,
-                store,
-                log,
-                repo,
-                run,
-                &format!("PR checks timed out: {}", keys.join(", ")),
-                &question,
-            )?;
-            return Ok(MergeStep::Done);
         }
     }
     match merge::run_merged_tree_checks(ctx, log, repo, run.id, &run.branch, CHILD_TIMEOUT_SECS)? {
@@ -1541,6 +1559,7 @@ fn run_issue_inner(
                     MergeStep::ReviewAgain => {}
                 }
             }
+            PHASE_CI_WAIT => return Ok(()),
             PHASE_DONE | PHASE_BLOCKED => return Ok(()),
             other => {
                 return Err(LumenError::Runtime(format!("unknown run phase '{other}'")));

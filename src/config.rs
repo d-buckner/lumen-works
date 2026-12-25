@@ -35,6 +35,7 @@ pub const PHASE_PR: &str = "pr";
 pub const PHASE_REVIEW: &str = "review";
 pub const PHASE_FIX: &str = "fix";
 pub const PHASE_MERGE: &str = "merge";
+pub const PHASE_CI_WAIT: &str = "ci_wait";
 pub const PHASE_DONE: &str = "done";
 pub const PHASE_BLOCKED: &str = "blocked";
 
@@ -52,7 +53,7 @@ pub const ACTIVE_PHASES: [&str; 7] = [
 pub const COMMENT_MARKER_PREFIX: &str = "<!-- lumen:";
 
 pub fn is_active_phase(phase: &str) -> bool {
-    !matches!(phase, PHASE_DONE | PHASE_BLOCKED)
+    !matches!(phase, PHASE_DONE | PHASE_BLOCKED | PHASE_CI_WAIT)
 }
 
 pub fn valid_phases() -> &'static [&'static str] {
@@ -64,6 +65,7 @@ pub fn valid_phases() -> &'static [&'static str] {
         PHASE_REVIEW,
         PHASE_FIX,
         PHASE_MERGE,
+        PHASE_CI_WAIT,
         PHASE_DONE,
         PHASE_BLOCKED,
     ]
@@ -256,6 +258,7 @@ mod tests {
         assert!(is_active_phase("legacy"));
         assert!(!is_active_phase("done"));
         assert!(!is_active_phase("blocked"));
+        assert!(!is_active_phase("ci_wait"));
     }
 
     #[test]

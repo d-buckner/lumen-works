@@ -1086,11 +1086,19 @@ where
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrCheckOutcome {
     Passed,
     Failed { checks: Vec<CheckFailure> },
     TimedOut { pending: Vec<CheckFailure> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrCheckState {
+    Passed,
+    Failed { checks: Vec<CheckFailure> },
+    Pending { pending: Vec<CheckFailure> },
 }
 
 #[derive(Debug, Default)]
@@ -1141,22 +1149,31 @@ fn pr_check_pending(check: &github::PrCheck) -> bool {
         )
 }
 
-pub fn wait_for_pr_checks(
-    log: &RunLog,
-    repo: &Repo,
-    pr_number: i64,
-    deadline: i64,
-) -> Result<PrCheckOutcome, LumenError> {
-    wait_for_pr_checks_with(
-        log,
-        repo,
-        pr_number,
-        config::CHECK_POLL_SECS,
-        TRANSIENT_RETRY_SLEEP_SECS,
-        deadline,
-    )
+fn classify_pr_checks(checks: &[github::PrCheck]) -> PrCheckState {
+    let mut failed = Vec::new();
+    let mut pending = Vec::new();
+    for check in checks {
+        if pr_check_failed(check) {
+            failed.push(check_failure(&check.name, &check.link));
+        } else if pr_check_pending(check) {
+            pending.push(check_failure(&check.name, &check.link));
+        }
+    }
+    if !failed.is_empty() {
+        PrCheckState::Failed { checks: failed }
+    } else if !pending.is_empty() {
+        PrCheckState::Pending { pending }
+    } else {
+        PrCheckState::Passed
+    }
 }
 
+pub fn check_pr_checks(repo: &Repo, pr_number: i64) -> Result<PrCheckState, LumenError> {
+    let checks = github::list_pr_checks(repo, pr_number)?;
+    Ok(classify_pr_checks(&checks))
+}
+
+#[cfg(test)]
 fn wait_for_pr_checks_with(
     log: &RunLog,
     repo: &Repo,
@@ -1169,37 +1186,32 @@ fn wait_for_pr_checks_with(
         let checks = retry_github(log, "listing PR checks", retry_sleep_secs, || {
             github::list_pr_checks(repo, pr_number)
         })?;
-        let mut failed = Vec::new();
-        let mut pending = Vec::new();
-        for check in &checks {
-            if pr_check_failed(check) {
-                failed.push(check_failure(&check.name, &check.link));
-            } else if pr_check_pending(check) {
-                pending.push(check_failure(&check.name, &check.link));
+        match classify_pr_checks(&checks) {
+            PrCheckState::Failed { checks: failed } => {
+                log.log(&format!(
+                    "PR checks failed for PR #{pr_number}: {}",
+                    failure_names(&failed)
+                ));
+                return Ok(PrCheckOutcome::Failed { checks: failed });
             }
-        }
-        if !failed.is_empty() {
-            log.log(&format!(
-                "PR checks failed for PR #{pr_number}: {}",
-                failure_names(&failed)
-            ));
-            return Ok(PrCheckOutcome::Failed { checks: failed });
-        }
-        if pending.is_empty() {
-            log.log(&format!("PR checks passed for PR #{pr_number}"));
-            return Ok(PrCheckOutcome::Passed);
-        }
-        if unix_now() >= deadline {
-            log.log(&format!(
-                "PR checks timed out for PR #{pr_number}: {}",
-                failure_names(&pending)
-            ));
-            return Ok(PrCheckOutcome::TimedOut { pending });
-        }
-        let remaining = (deadline - unix_now()).max(0) as u64;
-        let sleep_secs = poll_secs.min(remaining);
-        if sleep_secs > 0 {
-            std::thread::sleep(Duration::from_secs(sleep_secs));
+            PrCheckState::Passed => {
+                log.log(&format!("PR checks passed for PR #{pr_number}"));
+                return Ok(PrCheckOutcome::Passed);
+            }
+            PrCheckState::Pending { pending } => {
+                if unix_now() >= deadline {
+                    log.log(&format!(
+                        "PR checks timed out for PR #{pr_number}: {}",
+                        failure_names(&pending)
+                    ));
+                    return Ok(PrCheckOutcome::TimedOut { pending });
+                }
+                let remaining = (deadline - unix_now()).max(0) as u64;
+                let sleep_secs = poll_secs.min(remaining);
+                if sleep_secs > 0 {
+                    std::thread::sleep(Duration::from_secs(sleep_secs));
+                }
+            }
         }
     }
 }

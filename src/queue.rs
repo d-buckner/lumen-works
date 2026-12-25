@@ -13,7 +13,8 @@ use signal_hook::SigId;
 
 use crate::config::{
     ensure_private_dir, is_active_phase, Ctx, LABEL_BLOCKED, LABEL_REVIEW, LABEL_WORKING,
-    LEASE_SECS, PHASE_BLOCKED, SETTING_GLOBAL_MAX_CONCURRENT, TRANSIENT_RETRIES,
+    LEASE_SECS, PHASE_BLOCKED, PHASE_CI_WAIT, PHASE_MERGE, SETTING_GLOBAL_MAX_CONCURRENT,
+    TRANSIENT_RETRIES,
 };
 use crate::error::LumenError;
 use crate::git;
@@ -135,6 +136,10 @@ pub fn tick(ctx: &Ctx) -> Result<TickReport, LumenError> {
     if interrupted.is_set() {
         return Ok(report);
     }
+    resume_parked_runs(ctx, &store, &repos, now, &mut report)?;
+    if interrupted.is_set() {
+        return Ok(report);
+    }
     claim_ready_issues(ctx, &store, &repos, now, &mut report, &interrupted)?;
 
     Ok(report)
@@ -144,7 +149,7 @@ fn prune_stale_work(ctx: &Ctx, store: &Store, repos: &[Repo]) -> Result<(), Lume
     let mut keep_paths = Vec::new();
     let mut keep_branches = Vec::new();
     for run in store.list_unfinished_runs()? {
-        if is_active_phase(&run.phase) || run.phase == PHASE_BLOCKED {
+        if is_active_phase(&run.phase) || run.phase == PHASE_CI_WAIT || run.phase == PHASE_BLOCKED {
             keep_paths.push(ctx.worktree_path(&run.repo, run.issue, run.id)?);
             keep_paths.push(merge::merge_worktree_path(ctx, &run.repo, run.id)?);
             keep_branches.push(run.branch);
@@ -192,6 +197,84 @@ fn resume_stale_runs(
             Err(err) => {
                 eprintln!("could not resume run {}: {err}", stale.id);
                 store.set_run_lease(stale.id, now)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resume_parked_runs(
+    ctx: &Ctx,
+    store: &Store,
+    repos: &[Repo],
+    now: i64,
+    report: &mut TickReport,
+) -> Result<(), LumenError> {
+    let parked = store.list_ci_wait_runs()?;
+    if parked.is_empty() {
+        return Ok(());
+    }
+    let global_max = store.get_setting(SETTING_GLOBAL_MAX_CONCURRENT)?;
+    for run in parked {
+        let Some(repo) = repos.iter().find(|repo| repo.name == run.repo) else {
+            continue;
+        };
+        let Some(pr_number) = run.pr_number else {
+            continue;
+        };
+        match merge::check_pr_checks(repo, pr_number) {
+            Ok(merge::PrCheckState::Pending { pending }) => {
+                if now < run.lease_until {
+                    continue;
+                }
+                if let Err(err) = crate::run::block_ci_timeout(ctx, store, repo, &run, &pending) {
+                    eprintln!("could not block timed-out run {}: {err}", run.id);
+                }
+                continue;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("could not check PR checks for parked run {}: {err}", run.id);
+                continue;
+            }
+        }
+        enum ParkOutcome {
+            Resumed,
+            NoSlot,
+            Skipped,
+        }
+        let outcome = store.immediate_transaction(|tx| -> Result<ParkOutcome, LumenError> {
+            let Some(current) = tx.get_run(run.id)? else {
+                return Ok(ParkOutcome::Skipped);
+            };
+            if current.phase != PHASE_CI_WAIT {
+                return Ok(ParkOutcome::Skipped);
+            }
+            if tx.active_run_count()? >= global_max
+                || tx.active_run_count_for_repo(&repo.name)? >= repo.max_concurrent
+            {
+                return Ok(ParkOutcome::NoSlot);
+            }
+            tx.set_run_phase(run.id, PHASE_MERGE)?;
+            tx.set_run_lease(run.id, now + LEASE_SECS)?;
+            Ok(ParkOutcome::Resumed)
+        })?;
+        match outcome {
+            ParkOutcome::Resumed => {}
+            ParkOutcome::NoSlot | ParkOutcome::Skipped => continue,
+        }
+        let summary = RunSummary {
+            run_id: run.id,
+            repo: run.repo.clone(),
+            issue: run.issue,
+            branch: run.branch.clone(),
+        };
+        match spawn_child(ctx, run.id) {
+            Ok(()) => report.resumed.push(summary),
+            Err(err) => {
+                eprintln!("could not resume parked run {}: {err}", run.id);
+                let _ = store.set_run_phase(run.id, PHASE_CI_WAIT);
+                let _ = store.set_run_lease(run.id, run.lease_until);
             }
         }
     }
@@ -465,6 +548,13 @@ case "$1 $2" in
       printf '[]'
     fi
     ;;
+  "pr checks")
+    if [ -f '{root}/pr_checks_'"$3"'.json' ]; then
+      cat '{root}/pr_checks_'"$3"'.json'
+    else
+      printf '[]'
+    fi
+    ;;
   "issue edit")
     if [ -f '{root}/label_failures' ]; then
       n=$(cat '{root}/label_failures')
@@ -569,6 +659,14 @@ exit 0
             fs::create_dir_all(&dir).unwrap();
             let path = dir.join(format!("{}.json", repo.replace('/', "_")));
             fs::write(path, format!("[{}]", entries.join(","))).unwrap();
+        }
+
+        fn write_pr_checks(&self, pr_number: i64, checks: &str) {
+            fs::write(
+                self.root.join(format!("pr_checks_{pr_number}.json")),
+                checks,
+            )
+            .unwrap();
         }
 
         fn set_label_failures(&self, failures: u32, stderr: &str) {
@@ -1302,5 +1400,45 @@ exit 0
             store.get_run(blocked).unwrap().unwrap().phase,
             PHASE_BLOCKED
         );
+    }
+
+    #[test]
+    fn parked_ci_wait_run_frees_slot_and_resumes_before_new_claims() {
+        let fake = FakeQueue::new();
+        let ctx = fake.ctx();
+        let store = Store::open(&ctx).unwrap();
+        add_repo(&store, "owner/a", 1, None);
+        let now = unix_now();
+        let parked = store
+            .insert_run("owner/a", 1, "lumen/issue-1-parked", now + 300, now)
+            .unwrap();
+        store.set_run_phase(parked, PHASE_CI_WAIT).unwrap();
+        store.set_run_pr_number(parked, 5).unwrap();
+        fake.write_pr_checks(
+            5,
+            r#"[{"name":"build","state":"pending","bucket":"pending","link":""}]"#,
+        );
+        fake.write_issues("owner/a", &[(2, "Next issue", "2024-01-02T00:00:00Z")]);
+
+        let first = tick(&ctx).unwrap();
+        assert_eq!(store.get_run(parked).unwrap().unwrap().phase, PHASE_CI_WAIT);
+        assert_eq!(first.resumed.len(), 0);
+        assert_eq!(first.claimed.len(), 1);
+        assert_eq!(first.claimed[0].issue, 2);
+        assert_eq!(store.active_run_count().unwrap(), 1);
+        let claimed_id = first.claimed[0].run_id;
+        store.finish_run(claimed_id).unwrap();
+
+        fake.write_pr_checks(
+            5,
+            r#"[{"name":"build","state":"success","bucket":"pass","link":""}]"#,
+        );
+        fake.write_issues("owner/a", &[(3, "Third issue", "2024-01-03T00:00:00Z")]);
+        let second = tick(&ctx).unwrap();
+        assert_eq!(second.resumed.len(), 1);
+        assert_eq!(second.resumed[0].run_id, parked);
+        assert_eq!(store.get_run(parked).unwrap().unwrap().phase, PHASE_MERGE);
+        assert!(second.claimed.is_empty());
+        assert!(store.active_run("owner/a", 3).unwrap().is_none());
     }
 }

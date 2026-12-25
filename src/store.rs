@@ -8,11 +8,12 @@ use rusqlite::{
 use crate::config::{
     ensure_private_dir, parse_repo_name, valid_phases, Ctx, DEFAULT_AGENT_COMMAND,
     DEFAULT_GLOBAL_MAX_CONCURRENT, DEFAULT_MAX_AUTO_DIFF_LINES, DEFAULT_REPO_MAX_CONCURRENT,
-    LABEL_READY, PHASE_CLAIM, SETTING_GLOBAL_MAX_CONCURRENT,
+    LABEL_READY, PHASE_CI_WAIT, PHASE_CLAIM, SETTING_GLOBAL_MAX_CONCURRENT,
 };
 use crate::error::LumenError;
 
 const ACTIVE_PREDICATE: &str = "phase NOT IN ('done', 'blocked')";
+const SLOT_PREDICATE: &str = "phase NOT IN ('done', 'blocked', 'ci_wait')";
 
 const SCHEMA_TABLES_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS settings (
@@ -572,15 +573,20 @@ impl Store {
         self.query_runs(&sql, params![issue])
     }
 
+    pub fn list_ci_wait_runs(&self) -> Result<Vec<Run>, LumenError> {
+        let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE phase = ?1 ORDER BY id");
+        self.query_runs(&sql, params![PHASE_CI_WAIT])
+    }
+
     pub fn active_run_count(&self) -> Result<i64, LumenError> {
-        let sql = format!("SELECT COUNT(*) FROM runs WHERE {ACTIVE_PREDICATE}");
+        let sql = format!("SELECT COUNT(*) FROM runs WHERE {SLOT_PREDICATE}");
         self.conn
             .query_row(&sql, (), |row| row.get(0))
             .map_err(|e| sqlite_error("count active runs", e))
     }
 
     pub fn active_run_count_for_repo(&self, repo: &str) -> Result<i64, LumenError> {
-        let sql = format!("SELECT COUNT(*) FROM runs WHERE repo = ?1 AND {ACTIVE_PREDICATE}");
+        let sql = format!("SELECT COUNT(*) FROM runs WHERE repo = ?1 AND {SLOT_PREDICATE}");
         self.conn
             .query_row(&sql, params![repo], |row| row.get(0))
             .map_err(|e| sqlite_error("count active runs", e))
@@ -588,7 +594,7 @@ impl Store {
 
     pub fn stale_active_runs(&self, now: i64) -> Result<Vec<Run>, LumenError> {
         let sql = format!(
-            "SELECT {RUN_COLUMNS} FROM runs WHERE {ACTIVE_PREDICATE} AND lease_until <= ?1 ORDER BY id"
+            "SELECT {RUN_COLUMNS} FROM runs WHERE {SLOT_PREDICATE} AND lease_until <= ?1 ORDER BY id"
         );
         self.query_runs(&sql, params![now])
     }
@@ -1430,6 +1436,23 @@ mod tests {
         ));
 
         assert!(store.list_repos().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ci_wait_runs_are_parked_and_do_not_occupy_slots_or_stale_resume() {
+        let (_tmp, _ctx, store) = open_store();
+        let parked = insert_test_run(&store, "a/b", 1, 500, 10);
+        store
+            .set_run_phase(parked, crate::config::PHASE_CI_WAIT)
+            .unwrap();
+
+        assert_eq!(store.active_run_count().unwrap(), 0);
+        assert_eq!(store.active_run_count_for_repo("a/b").unwrap(), 0);
+        assert!(store.stale_active_runs(1000).unwrap().is_empty());
+        let parked_runs = store.list_ci_wait_runs().unwrap();
+        assert_eq!(parked_runs.len(), 1);
+        assert_eq!(parked_runs[0].id, parked);
+        assert!(store.active_run("a/b", 1).unwrap().is_some());
     }
 
     #[test]
