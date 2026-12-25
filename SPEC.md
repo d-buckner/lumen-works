@@ -227,7 +227,9 @@ installing the new binary.
   was applied by the repository owner or authenticated `gh` account. Do the count and insert inside one
   `BEGIN IMMEDIATE` SQLite transaction so two ticks cannot exceed a limit. If a
   lowered limit leaves active runs above the limit, do not kill them; claim no
-  new work until the count drops.
+  new work until the count drops. A parked run that is ready to merge and
+  cannot resume in the tick keeps its slot reserved, so a slot that frees during
+  the tick goes to the parked merge before new work.
 - Claim by swapping `ready` to `working` with `gh issue edit`. Before starting,
   check for an open PR linked to the issue and for an active run in SQLite.
   Mark older blocked runs for the same issue as done so status shows only the
