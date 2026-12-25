@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::SigId;
 
+use crate::agent::RunLog;
 use crate::config::{
     ensure_private_dir, is_active_phase, Ctx, LABEL_BLOCKED, LABEL_REVIEW, LABEL_WORKING,
     LEASE_SECS, PHASE_BLOCKED, PHASE_CI_WAIT, PHASE_MERGE, SETTING_GLOBAL_MAX_CONCURRENT,
@@ -136,7 +137,7 @@ pub fn tick(ctx: &Ctx) -> Result<TickReport, LumenError> {
     if interrupted.is_set() {
         return Ok(report);
     }
-    resume_stale_runs(ctx, &store, now, &mut report)?;
+    resume_stale_runs(ctx, &store, &repos, now, &mut report)?;
     if interrupted.is_set() {
         return Ok(report);
     }
@@ -168,6 +169,7 @@ fn prune_stale_work(ctx: &Ctx, store: &Store, repos: &[Repo]) -> Result<(), Lume
 fn resume_stale_runs(
     ctx: &Ctx,
     store: &Store,
+    repos: &[Repo],
     now: i64,
     report: &mut TickReport,
 ) -> Result<(), LumenError> {
@@ -175,9 +177,23 @@ fn resume_stale_runs(
     if stale_runs.is_empty() {
         return Ok(());
     }
+    let mut eligible = Vec::new();
+    for stale in stale_runs {
+        if let Some(repo) = repos.iter().find(|repo| repo.name == stale.repo) {
+            if crate::run::issue_closed_without_run_pr(repo, &stale)? {
+                let log = RunLog::open(ctx.log_path(stale.id))?;
+                crate::run::finish_run_for_closed_issue(store, &stale, &log)?;
+                continue;
+            }
+        }
+        eligible.push(stale);
+    }
+    if eligible.is_empty() {
+        return Ok(());
+    }
     let resumed = store.immediate_transaction(|tx| -> Result<Vec<Run>, LumenError> {
         let mut resumed = Vec::new();
-        for stale in &stale_runs {
+        for stale in &eligible {
             let current = tx.get_run(stale.id)?;
             match current {
                 Some(run) if is_active_phase(&run.phase) && run.lease_until <= now => {
@@ -274,6 +290,11 @@ fn resume_parked_runs(
         let Some(repo) = repos.iter().find(|repo| repo.name == run.repo) else {
             continue;
         };
+        if crate::run::issue_closed_without_run_pr(repo, &run)? {
+            let log = RunLog::open(ctx.log_path(run.id))?;
+            crate::run::finish_run_for_closed_issue(store, &run, &log)?;
+            continue;
+        }
         let Some(pr_number) = run.pr_number else {
             continue;
         };
@@ -536,7 +557,9 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ensure_private_dir, PHASE_DONE, PHASE_PREPARE, PHASE_REVIEW};
+    use crate::config::{
+        ensure_private_dir, PHASE_DONE, PHASE_IMPLEMENT, PHASE_PR, PHASE_PREPARE, PHASE_REVIEW,
+    };
     use crate::store::NewRepo;
     use std::ffi::OsString;
     use std::fs;
@@ -578,6 +601,22 @@ for a in "$@"; do
 done
 key=$(printf '%s' "$repo" | tr '/' '_')
 case "$1 $2" in
+  "issue view")
+    number="$3"
+    view='{root}/issue_views/'"$key"'_'"$number"'.json'
+    if [ -f "$view" ]; then
+      cat "$view"
+    elif [ -f '{root}/issues/'"$key"'.json' ]; then
+      python3 -c 'import json,sys
+data=json.load(open(sys.argv[1]))
+items=data if isinstance(data,list) else []
+item=next((i for i in items if str(i.get("number"))==sys.argv[2]),{{}})
+labels=[{{"name": l}} if isinstance(l,str) else l for l in item.get("labels",[])]
+print(json.dumps({{"title":item.get("title","Task"),"body":item.get("body","Task body"),"state":item.get("state","OPEN"),"labels":labels,"comments":item.get("comments",[])}}))' '{root}/issues/'"$key"'.json' "$number"
+    else
+      printf '{{"title":"Task","body":"Task body","state":"OPEN","labels":[],"comments":[]}}'
+    fi
+    ;;
   "issue list")
     if [ -f '{root}/issues/'"$key"'.json' ]; then
       cat '{root}/issues/'"$key"'.json'
@@ -602,6 +641,24 @@ case "$1 $2" in
         fi
         ;;
     esac
+    ;;
+  "pr view")
+    number="$3"
+    view='{root}/pr_views/'"$key"'_'"$number"'.json'
+    if [ -f "$view" ]; then
+      cat "$view"
+    elif [ -f '{root}/prs/'"$key"'.json' ]; then
+      python3 -c 'import json,sys
+data=json.load(open(sys.argv[1]))
+items=data if isinstance(data,list) else []
+item=next((i for i in items if str(i.get("number"))==sys.argv[2]),None)
+if item is None:
+    print(json.dumps({{"state":"CLOSED","number":int(sys.argv[2]),"url":"","body":"","headRefName":"","headRefOid":"","baseRefName":"main","title":""}}))
+else:
+    print(json.dumps({{"state":item.get("state","OPEN"),"number":item.get("number",int(sys.argv[2])),"url":item.get("url",""),"body":item.get("body",""),"headRefName":item.get("headRefName",""),"headRefOid":item.get("headRefOid",""),"baseRefName":item.get("baseRefName","main"),"title":item.get("title","")}}))' '{root}/prs/'"$key"'.json' "$number"
+    else
+      printf '{{"state":"CLOSED","number":%s,"url":"","body":"","headRefName":"","headRefOid":"","baseRefName":"main","title":""}}' "$number"
+    fi
     ;;
   "pr list")
     if [ -f '{root}/prs/'"$key"'.json' ]; then
@@ -708,6 +765,19 @@ exit 0
             fs::create_dir_all(&dir).unwrap();
             let path = dir.join(format!("{}.json", repo.replace('/', "_")));
             fs::write(path, format!("[{}]", entries.join(","))).unwrap();
+        }
+
+        fn write_issue_view(&self, repo: &str, number: i64, state: &str) {
+            let dir = self.root.join("issue_views");
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{}_{}.json", repo.replace('/', "_"), number));
+            fs::write(
+                path,
+                format!(
+                    r#"{{"title":"Issue {number}","body":"Issue body","state":"{state}","labels":[],"comments":[]}}"#
+                ),
+            )
+            .unwrap();
         }
 
         fn write_prs(&self, repo: &str, prs: &[(i64, &str, &str)]) {
@@ -1543,5 +1613,59 @@ exit 0
         assert_eq!(store.get_run(parked).unwrap().unwrap().phase, PHASE_MERGE);
         assert!(second.claimed.is_empty());
         assert!(store.active_run("owner/a", 3).unwrap().is_none());
+    }
+    #[test]
+    fn closed_issue_before_pr_phase_releases_slot_without_spawning_run() {
+        let fake = FakeQueue::new();
+        let ctx = fake.ctx();
+        let store = Store::open(&ctx).unwrap();
+        add_repo(&store, "owner/a", 1, None);
+        let now = unix_now();
+        let stale = store
+            .insert_run("owner/a", 1, "lumen/issue-1-work", now - 10, now - 20)
+            .unwrap();
+        store.set_run_phase(stale, PHASE_IMPLEMENT).unwrap();
+        fake.write_issue_view("owner/a", 1, "CLOSED");
+
+        let report = tick(&ctx).unwrap();
+
+        assert!(report.resumed.is_empty());
+        assert!(report.claimed.is_empty());
+        assert_eq!(store.get_run(stale).unwrap().unwrap().phase, PHASE_DONE);
+        assert_eq!(store.active_run_count().unwrap(), 0);
+        assert!(fake.lumen_calls().is_empty());
+        assert!(!fake
+            .gh_calls()
+            .iter()
+            .any(|call| call.contains("pr create")));
+    }
+
+    #[test]
+    fn tick_does_not_respawn_run_after_phase_error() {
+        let fake = FakeQueue::new();
+        let ctx = fake.ctx();
+        let store = Store::open(&ctx).unwrap();
+        add_repo(&store, "owner/a", 1, None);
+        let now = unix_now();
+        let stale = store
+            .insert_run("owner/a", 1, "lumen/issue-1-work", now - 10, now - 20)
+            .unwrap();
+        store.set_run_phase(stale, PHASE_PR).unwrap();
+        store
+            .block_run(stale, "PR body contains placeholder text 'todo'")
+            .unwrap();
+
+        let report = tick(&ctx).unwrap();
+
+        assert!(report.resumed.is_empty());
+        assert!(fake.lumen_calls().is_empty());
+        assert_eq!(store.active_run_count().unwrap(), 0);
+        let run = store.get_run(stale).unwrap().unwrap();
+        assert_eq!(run.phase, PHASE_BLOCKED);
+        assert!(run
+            .blocked_reason
+            .as_deref()
+            .unwrap()
+            .contains("placeholder"));
     }
 }

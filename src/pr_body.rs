@@ -176,20 +176,9 @@ fn normalize_ws(text: &str) -> String {
 }
 
 fn issue_problem(body: &str) -> Option<String> {
-    if let Some(section) = merge::parse_issue_section(body, &["Problem", "Problem statement"]) {
-        let trimmed = section.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        return Some(trimmed.to_string());
-    }
-    None
+    merge::parse_issue_section(body, &["Problem", "Problem statement"])
+        .map(|section| section.trim().to_string())
+        .filter(|section| !section.is_empty())
 }
 
 fn find_line_with_any(text: &str, terms: &[String]) -> Option<String> {
@@ -964,6 +953,18 @@ mod tests {
         assert_eq!(body.matches("Fixes #42").count(), 1);
         let why = section_content(&body, "Why");
         assert!(why.contains("PR body ships with blank template text."));
+    }
+
+    #[test]
+    fn single_paragraph_issue_body_is_not_copied_verbatim_into_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut input = sample_input(tmp.path());
+        input.issue.body = "This single paragraph describes a long problem statement that must not be copied verbatim into the pull request body.".to_string();
+        let body = build_body(&input).unwrap();
+        validate_body(&body, &input.issue).unwrap();
+        let why = section_content(&body, "Why");
+        assert!(why.contains("Build complete PR bodies"), "{why}");
+        assert!(!why.contains("This single paragraph"), "{why}");
     }
 
     #[test]
