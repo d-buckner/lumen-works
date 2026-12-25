@@ -1351,6 +1351,14 @@ fn commit_check_state(check: &github::CommitCheckRun) -> BaseCheckState {
     }
 }
 
+pub fn base_checks_passed(repo: &Repo, merge_commit: &str) -> Result<bool, LumenError> {
+    let result = github::commit_check_runs(repo, merge_commit)?;
+    Ok(result
+        .check_runs
+        .iter()
+        .all(|check| matches!(commit_check_state(check), BaseCheckState::Passed)))
+}
+
 pub fn watch_base_checks(
     log: &RunLog,
     repo: &Repo,

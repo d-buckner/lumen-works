@@ -112,18 +112,22 @@ pub fn tick(ctx: &Ctx) -> Result<TickReport, LumenError> {
     }
     let _scheduler_lock = lock_file;
 
+    let store = Store::open(ctx)?;
     if ctx.paused_path().exists() {
         let text = fs::read_to_string(ctx.paused_path()).unwrap_or_default();
-        let reason = text.lines().next().unwrap_or("").trim();
-        if reason.is_empty() {
-            eprintln!("queue is paused: {}", ctx.paused_path().display());
+        if auto_unpause_if_base_green(ctx, &store, &text) {
+            eprintln!("queue unpaused: base branch checks passed");
         } else {
-            eprintln!("queue is paused: {reason}");
+            let reason = text.lines().next().unwrap_or("").trim();
+            if reason.is_empty() {
+                eprintln!("queue is paused: {}", ctx.paused_path().display());
+            } else {
+                eprintln!("queue is paused: {reason}");
+            }
+            return Ok(TickReport::default());
         }
-        return Ok(TickReport::default());
     }
 
-    let store = Store::open(ctx)?;
     let now = unix_now();
     let repos = store.list_repos()?;
     let mut report = TickReport::default();
@@ -201,6 +205,57 @@ fn resume_stale_runs(
         }
     }
     Ok(())
+}
+
+fn pause_target(text: &str) -> Option<(String, String)> {
+    let mut repo = None;
+    let mut merge_commit = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("repo:") {
+            repo = Some(value.trim().to_string());
+        } else if let Some(value) = line.strip_prefix("merge_commit:") {
+            merge_commit = Some(value.trim().to_string());
+        }
+    }
+    match (repo, merge_commit) {
+        (Some(repo), Some(merge_commit)) if !repo.is_empty() && !merge_commit.is_empty() => {
+            Some((repo, merge_commit))
+        }
+        _ => None,
+    }
+}
+
+fn auto_unpause_if_base_green(ctx: &Ctx, store: &Store, text: &str) -> bool {
+    let Some((repo_name, merge_commit)) = pause_target(text) else {
+        return false;
+    };
+    let Ok(Some(repo)) = store.get_repo(&repo_name) else {
+        return false;
+    };
+    match merge::base_checks_passed(&repo, &merge_commit) {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(err) => {
+            eprintln!("could not check base branch checks for {merge_commit}: {err}");
+            return false;
+        }
+    }
+    match fs::read_to_string(ctx.paused_path()) {
+        Ok(current) if current != text => return false,
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    match fs::remove_file(ctx.paused_path()) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            eprintln!(
+                "could not remove queue pause file '{}': {err}",
+                ctx.paused_path().display()
+            );
+            false
+        }
+    }
 }
 
 fn resume_parked_runs(
@@ -539,6 +594,13 @@ case "$1 $2" in
         owner=$(printf '%s' "$2" | cut -d/ -f2)
         printf '[[{{"event":"labeled","label":{{"name":"ready"}},"actor":{{"login":"%s"}}}},{{"event":"labeled","label":{{"name":"go"}},"actor":{{"login":"%s"}}}}]]' "$owner" "$owner"
         ;;
+      */commits/*/check-runs*)
+        if [ -f '{root}/base_checks.json' ]; then
+          cat '{root}/base_checks.json'
+        else
+          printf '{{"check_runs":[]}}'
+        fi
+        ;;
     esac
     ;;
   "pr list")
@@ -667,6 +729,10 @@ exit 0
                 checks,
             )
             .unwrap();
+        }
+
+        fn write_base_checks(&self, checks: &str) {
+            fs::write(self.root.join("base_checks.json"), checks).unwrap();
         }
 
         fn set_label_failures(&self, failures: u32, stderr: &str) {
@@ -1400,6 +1466,43 @@ exit 0
             store.get_run(blocked).unwrap().unwrap().phase,
             PHASE_BLOCKED
         );
+    }
+
+    #[test]
+    fn paused_queue_auto_unpauses_when_recorded_base_checks_pass() {
+        let fake = FakeQueue::new();
+        let ctx = fake.ctx();
+        let store = Store::open(&ctx).unwrap();
+        add_repo(&store, "owner/a", 2, None);
+        fake.write_issues("owner/a", &[(1, "Ready", "2024-01-01T00:00:00Z")]);
+        fs::write(
+            ctx.paused_path(),
+            "timestamp: 10\nrepo: owner/a\npr: 5\nmerge_commit: merge123\nfailing_checks: ci\n",
+        )
+        .unwrap();
+        fake.write_base_checks(
+            r#"{"check_runs":[{"name":"ci","status":"in_progress","conclusion":null,"details_url":""}]}"#,
+        );
+
+        let report = tick(&ctx).unwrap();
+        assert_eq!(report, TickReport::default());
+        assert!(ctx.paused_path().exists());
+        assert!(report.claimed.is_empty());
+
+        fake.write_base_checks(
+            r#"{"check_runs":[{"name":"ci","status":"completed","conclusion":"failure","details_url":""}]}"#,
+        );
+        let report = tick(&ctx).unwrap();
+        assert_eq!(report, TickReport::default());
+        assert!(ctx.paused_path().exists());
+
+        fake.write_base_checks(
+            r#"{"check_runs":[{"name":"ci","status":"completed","conclusion":"success","details_url":""}]}"#,
+        );
+        let report = tick(&ctx).unwrap();
+        assert!(!ctx.paused_path().exists());
+        assert_eq!(report.claimed.len(), 1);
+        assert_eq!(report.claimed[0].issue, 1);
     }
 
     #[test]
