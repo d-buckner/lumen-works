@@ -237,7 +237,7 @@ The timer runs `lumen run` every minute. The service is `Type=oneshot` and runs 
 
 ## Pause Sentinel
 
-If base-branch CI fails after a merge, Lumen Works writes `$STATE/queue.paused` and opens one fix issue. The queue stays paused while the file exists. Remove the file after the fix to resume:
+If base-branch CI fails after a merge, Lumen Works writes `$STATE/queue.paused` and opens one fix issue. The queue stays paused while the recorded base checks are failing or pending. Once those checks pass, the next tick removes the file and resumes automatically. You can still remove the file manually after fixing the base branch:
 
 ```sh
 rm "$STATE/queue.paused"

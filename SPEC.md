@@ -438,7 +438,10 @@ resumes it when checks finish.
 
 Use squash merge by default. Delete the branch after merge. Wait for post-merge
 CI on the base branch. If it fails, pause the queue, open one fix issue or
-revert run, and do not continue merging.
+revert run, and do not continue merging. A paused tick re-checks the recorded
+merge commit: if all base checks now pass, it removes `queue.paused` and
+continues; while checks are failed, pending, or unreadable, the queue stays
+paused. A human can still remove the file manually.
 
 ### Phase 6: Close Out
 

@@ -213,9 +213,10 @@ these results:
 - The queue pause file exists at `$LUMEN_STATE_DIR/queue.paused` and records the
   repository, PR, merge commit, and failing check.
 - The worker opens one fix issue for the base branch failure.
-- Further ticks do not claim ready issues until a human removes the pause file.
-
-Remove the pause file only after the base branch is green.
+- Further ticks do not claim ready issues while the recorded base checks are
+  failing or pending. Once those checks pass, the next tick removes the pause
+  file and resumes; a human can also remove the pause file after the base
+  branch is green.
 
 ## 9. Cleanup Check
 
