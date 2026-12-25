@@ -361,6 +361,7 @@ fn cli_help_lists_commands_examples_and_exit_codes_for_every_command() {
         "retry",
         "cancel",
         "doctor",
+        "migrate",
         "mcp",
         "lumen repo add owner/name --validate './scripts/validate --tier pr'",
         "lumen repo set owner/name max_concurrent 2",
@@ -387,6 +388,7 @@ fn cli_help_lists_commands_examples_and_exit_codes_for_every_command() {
         &["retry", "--help"],
         &["cancel", "--help"],
         &["doctor", "--help"],
+        &["migrate", "--help"],
         &["mcp", "--help"],
     ];
     for args in commands {
@@ -525,7 +527,15 @@ fn cli_repo_add_set_and_config_set_print_human_and_json() {
         .contains("matches the task contract"));
     assert_eq!(
         value["labels_created"],
-        serde_json::json!(["ready", "working", "review", "blocked", "human-review"])
+        serde_json::json!([
+            "ready",
+            "working",
+            "review",
+            "fixing",
+            "ci-pending",
+            "blocked",
+            "human-review"
+        ])
     );
     assert_eq!(value["labels_present"], serde_json::json!([]));
 
@@ -606,7 +616,15 @@ fn cli_doctor_reports_human_and_json_and_exits_3_on_failure() {
     );
     env.write_labels(
         "owner/name",
-        &["ready", "working", "review", "blocked", "human-review"],
+        &[
+            "ready",
+            "working",
+            "review",
+            "fixing",
+            "ci-pending",
+            "blocked",
+            "human-review",
+        ],
     );
 
     let healthy_json = env.run(&["doctor", "--json"]);
@@ -1008,7 +1026,14 @@ fn cli_nudge_retry_cancel_results_and_missing_targets_exit_4() {
     assert_eq!(cancel_value["cancelled"], true);
     assert_eq!(
         cancel_value["labels_removed"],
-        serde_json::json!(["ready", "working", "review", "blocked"])
+        serde_json::json!([
+            "ready",
+            "working",
+            "review",
+            "fixing",
+            "ci-pending",
+            "blocked"
+        ])
     );
     let (phase, reason): (String, Option<String>) = conn
         .query_row(
@@ -1019,9 +1044,9 @@ fn cli_nudge_retry_cancel_results_and_missing_targets_exit_4() {
         .unwrap();
     assert_eq!(phase, "done");
     assert_eq!(reason.as_deref(), Some("cancelled"));
-    assert!(env
-        .log("gh.log")
-        .contains("issue edit 8 --remove-label ready,working,review,blocked --repo owner/name"));
+    assert!(env.log("gh.log").contains(
+        "issue edit 8 --remove-label ready,working,review,fixing,ci-pending,blocked --repo owner/name"
+    ));
 
     let cancel_again = env.run(&["cancel", "8"]);
     assert_eq!(cancel_again.status.code(), Some(4));
@@ -1529,7 +1554,7 @@ fn interrupted_tick_during_claim_rolls_back_so_next_tick_starts_issue() {
         .unwrap();
     assert!(phase != "done" && phase != "blocked", "{phase}");
     assert!(env.log("gh_success.log").contains(
-        "issue edit 1 --add-label working --remove-label ready,blocked,review --repo owner/name"
+        "issue edit 1 --add-label working --remove-label ready,blocked,review,fixing,ci-pending --repo owner/name"
     ));
 }
 
@@ -1605,7 +1630,7 @@ fn service_restart_keeps_active_run_issue_children_and_claim_state_consistent() 
     );
     for issue in [1, 2] {
         let expected = format!(
-            "issue edit {issue} --add-label working --remove-label ready,blocked,review --repo owner/name"
+            "issue edit {issue} --add-label working --remove-label ready,blocked,review,fixing,ci-pending --repo owner/name"
         );
         assert!(success.lines().any(|line| line == expected), "{success}");
     }
@@ -1628,7 +1653,19 @@ fn update_script_completes_during_active_tick_without_stopping_active_runs() {
     write_script(&bin.join("git"), "#!/bin/sh\nexit 0\n");
     write_script(
         &bin.join("cargo"),
-        "#!/bin/sh\nmkdir -p target/release\nprintf '#!/bin/sh\\nexit 0\\n' > target/release/lumen\nchmod +x target/release/lumen\nexit 0\n",
+        &format!(
+            r#"#!/bin/sh
+mkdir -p target/release
+cat > target/release/lumen <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+exit 0
+EOF
+chmod +x target/release/lumen
+exit 0
+"#,
+            root.join("migrate.log").display()
+        ),
     );
     write_script(&bin.join("install"), "#!/bin/sh\nexit 0\n");
     write_script(
@@ -1673,6 +1710,8 @@ fn update_script_completes_during_active_tick_without_stopping_active_runs() {
         systemctl_log.contains("--user start --no-block lumen.service"),
         "{systemctl_log}"
     );
+    let migrate_log = fs::read_to_string(root.join("migrate.log")).unwrap_or_default();
+    assert!(migrate_log.contains("migrate"), "{migrate_log}");
     assert!(
         !systemctl_log.contains("restart lumen.service") && !systemctl_log.contains("stop"),
         "{systemctl_log}"

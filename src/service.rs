@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::write_jsonl_line;
 use crate::config::{
-    ensure_private_dir, is_active_phase, parse_repo_name, Ctx, LABEL_BLOCKED, LABEL_HUMAN_REVIEW,
-    LABEL_REVIEW, LABEL_WORKING, PHASE_BLOCKED, SETTING_GLOBAL_MAX_CONCURRENT,
+    ensure_private_dir, is_active_phase, parse_repo_name, Ctx, LABEL_BLOCKED, LABEL_CI_PENDING,
+    LABEL_FIXING, LABEL_HUMAN_REVIEW, LABEL_REVIEW, LABEL_WORKING, PHASE_BLOCKED,
+    SETTING_GLOBAL_MAX_CONCURRENT,
 };
 use crate::error::LumenError;
 use crate::git;
@@ -824,6 +825,8 @@ pub fn cancel(ctx: &Ctx, target: &Target, client: Client) -> Result<CancelResult
         repo.ready_label.as_str(),
         LABEL_WORKING,
         LABEL_REVIEW,
+        LABEL_FIXING,
+        LABEL_CI_PENDING,
         LABEL_BLOCKED,
     ] {
         if !labels_removed.iter().any(|existing| existing == label) {
@@ -1096,42 +1099,7 @@ pub fn repo_add(ctx: &Ctx, request: RepoAddRequest) -> Result<RepoSummary, Lumen
     preview.base_branch = base_branch.clone();
     new_repo.base_branch = base_branch;
 
-    let ready_label = preview.ready_label.clone();
-    let desired_labels = [
-        (
-            ready_label.as_str(),
-            "0e8a16",
-            "Issue is eligible for work.",
-        ),
-        (LABEL_WORKING, "fbca04", "One run owns the issue."),
-        (LABEL_REVIEW, "1d76db", "PR is open and under review."),
-        (LABEL_BLOCKED, "d93f0b", "Human action is required."),
-        (
-            LABEL_HUMAN_REVIEW,
-            "5319e7",
-            "A person must review the PR before merge.",
-        ),
-    ];
-    let existing = github::list_labels(&preview)?;
-    let existing_lower: Vec<String> = existing
-        .iter()
-        .map(|label| label.to_ascii_lowercase())
-        .collect();
-    let mut labels_present = Vec::new();
-    let mut labels_created = Vec::new();
-    let mut ensured = HashSet::new();
-    for (label, color, description) in desired_labels {
-        let lower = label.to_ascii_lowercase();
-        if !ensured.insert(lower.clone()) {
-            continue;
-        }
-        if existing_lower.contains(&lower) {
-            labels_present.push(label.to_string());
-        } else {
-            github::ensure_label(&preview, label, color, description)?;
-            labels_created.push(label.to_string());
-        }
-    }
+    let (labels_present, labels_created) = ensure_desired_labels(&preview)?;
 
     let clone_path = git::ensure_clone(ctx, &preview)?;
     let guidance = read_repository_guidance(&clone_path);
@@ -1153,6 +1121,93 @@ pub fn repo_add(ctx: &Ctx, request: RepoAddRequest) -> Result<RepoSummary, Lumen
     summary.labels_created = labels_created;
     summary.labels_present = labels_present;
     Ok(summary)
+}
+
+fn desired_labels(ready_label: &str) -> [(&str, &'static str, &'static str); 7] {
+    [
+        (ready_label, "0e8a16", "Issue is eligible for work."),
+        (LABEL_WORKING, "fbca04", "One run owns the issue."),
+        (LABEL_REVIEW, "1d76db", "PR is open and under review."),
+        (LABEL_FIXING, "d4c5f9", "Run is fixing review findings."),
+        (
+            LABEL_CI_PENDING,
+            "bfdadc",
+            "PR checks are pending; run is parked.",
+        ),
+        (LABEL_BLOCKED, "d93f0b", "Human action is required."),
+        (
+            LABEL_HUMAN_REVIEW,
+            "5319e7",
+            "A person must review the PR before merge.",
+        ),
+    ]
+}
+
+fn ensure_desired_labels(repo: &Repo) -> Result<(Vec<String>, Vec<String>), LumenError> {
+    let existing = github::list_labels(repo)?;
+    let existing_lower: Vec<String> = existing
+        .iter()
+        .map(|label| label.to_ascii_lowercase())
+        .collect();
+    let mut labels_present = Vec::new();
+    let mut labels_created = Vec::new();
+    let mut ensured = HashSet::new();
+    for (label, color, description) in desired_labels(&repo.ready_label) {
+        let lower = label.to_ascii_lowercase();
+        if !ensured.insert(lower.clone()) {
+            continue;
+        }
+        if existing_lower.contains(&lower) {
+            labels_present.push(label.to_string());
+        } else {
+            github::ensure_label(repo, label, color, description)?;
+            labels_created.push(label.to_string());
+        }
+    }
+    Ok((labels_present, labels_created))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrateReport {
+    pub labels_created: Vec<String>,
+    pub issues_updated: Vec<String>,
+}
+
+pub fn migrate(ctx: &Ctx) -> Result<MigrateReport, LumenError> {
+    let mut report = MigrateReport::default();
+    if !ctx.db_path().is_file() {
+        return Ok(report);
+    }
+    let store = Store::open(ctx)?;
+    let repos = store.list_repos()?;
+    for repo in &repos {
+        let (_present, created) = ensure_desired_labels(repo)?;
+        for label in created {
+            report.labels_created.push(format!("{}:{label}", repo.name));
+        }
+    }
+    let remove_candidates = [LABEL_WORKING, LABEL_REVIEW, LABEL_FIXING];
+    for run in store.list_ci_wait_runs()? {
+        let Some(repo) = repos.iter().find(|repo| repo.name == run.repo) else {
+            continue;
+        };
+        let details = github::issue_details(repo, run.issue)?;
+        let has_target = details
+            .labels
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case(LABEL_CI_PENDING));
+        let remove = merge::label_removals_present(&details.labels, &remove_candidates);
+        if has_target && remove.is_empty() {
+            continue;
+        }
+        let add: &[&str] = if has_target { &[] } else { &[LABEL_CI_PENDING] };
+        let remove_refs: Vec<&str> = remove.iter().map(String::as_str).collect();
+        github::edit_issue_labels(repo, run.issue, add, &remove_refs)?;
+        report
+            .issues_updated
+            .push(format!("{}#{}", run.repo, run.issue));
+    }
+    Ok(report)
 }
 
 pub fn repo_set_max_concurrent(
@@ -1298,13 +1353,7 @@ fn check_agent_executable(command: &str) -> Result<(), String> {
 
 fn unique_labels(repo: &Repo) -> Vec<String> {
     let mut labels = Vec::new();
-    for label in [
-        repo.ready_label.as_str(),
-        LABEL_WORKING,
-        LABEL_REVIEW,
-        LABEL_BLOCKED,
-        LABEL_HUMAN_REVIEW,
-    ] {
+    for (label, _, _) in desired_labels(&repo.ready_label) {
         if !labels.iter().any(|existing| existing == label) {
             labels.push(label.to_string());
         }
@@ -1627,7 +1676,7 @@ fn write_audit(
 mod tests {
     use super::*;
     use crate::agent::{AgentSession, AgentSessionConfig, RunLog};
-    use crate::config::{PHASE_BLOCKED, PHASE_DONE, PHASE_IMPLEMENT, PHASE_REVIEW};
+    use crate::config::{PHASE_BLOCKED, PHASE_CI_WAIT, PHASE_DONE, PHASE_IMPLEMENT, PHASE_REVIEW};
     use crate::session::SessionRelay;
     use crate::test_support::PATH_LOCK as TEST_PATH_LOCK;
     use std::ffi::OsString;
@@ -1685,6 +1734,11 @@ fi
 if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
   f="$root/issues-$key.json"
   if [ -f "$f" ]; then cat "$f"; else printf '[]\n'; fi
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  f="$root/issue_view-$key-$3.json"
+  if [ -f "$f" ]; then cat "$f"; else printf '{"title":"Task","body":"Body","state":"OPEN","labels":[],"comments":[]}\n'; fi
   exit 0
 fi
 if [ "$1" = "issue" ] && [ "$2" = "edit" ]; then
@@ -1848,6 +1902,20 @@ done
             self.set_file(
                 &format!("issues-{}.json", repo.replace('/', "_")),
                 &format!("[{}]", entries.join(",")),
+            );
+        }
+
+        fn write_issue_view(&self, repo: &str, number: i64, labels: &[&str]) {
+            let entries: Vec<String> = labels
+                .iter()
+                .map(|label| format!(r#"{{"name":"{label}"}}"#))
+                .collect();
+            self.set_file(
+                &format!("issue_view-{}-{number}.json", repo.replace('/', "_")),
+                &format!(
+                    r#"{{"title":"Task","body":"Body","state":"OPEN","labels":[{}],"comments":[]}}"#,
+                    entries.join(",")
+                ),
             );
         }
 
@@ -2816,6 +2884,8 @@ done
                 "ready".to_string(),
                 "working".to_string(),
                 "review".to_string(),
+                "fixing".to_string(),
+                "ci-pending".to_string(),
                 "blocked".to_string()
             ]
         );
@@ -2854,7 +2924,7 @@ done
         let gh_log = env.gh_log();
         assert!(
             gh_log.contains(
-                "issue edit 9 --remove-label ready,working,review,blocked --repo owner/name"
+                "issue edit 9 --remove-label ready,working,review,fixing,ci-pending,blocked --repo owner/name"
             ),
             "gh log: {gh_log}"
         );
@@ -2904,7 +2974,7 @@ done
         .unwrap();
         assert!(!result.cleaned_worktree);
         assert!(!result.deleted_branch);
-        assert_eq!(result.labels_removed.len(), 4);
+        assert_eq!(result.labels_removed.len(), 6);
         assert!(result.cancelled);
         let run = store.get_run(run_id).unwrap().unwrap();
         assert_eq!(run.phase, PHASE_DONE);
@@ -2959,7 +3029,14 @@ done
         assert!(note.contains("docs/issue-template.md"), "note: {note}");
         assert_eq!(
             summary.labels_created,
-            vec!["working", "review", "blocked", "human-review"]
+            vec![
+                "working",
+                "review",
+                "fixing",
+                "ci-pending",
+                "blocked",
+                "human-review"
+            ]
         );
         assert_eq!(summary.labels_present, vec!["ready"]);
         assert!(clone_path.is_dir());
@@ -2994,6 +3071,12 @@ done
             "label create review --color 1d76db --description PR is open and under review. --repo owner/name"
         ));
         assert!(gh_log.contains(
+            "label create fixing --color d4c5f9 --description Run is fixing review findings. --repo owner/name"
+        ));
+        assert!(gh_log.contains(
+            "label create ci-pending --color bfdadc --description PR checks are pending; run is parked. --repo owner/name"
+        ));
+        assert!(gh_log.contains(
             "label create blocked --color d93f0b --description Human action is required. --repo owner/name"
         ));
         assert!(gh_log.contains(
@@ -3023,7 +3106,15 @@ done
         env.set_file("agents_doc", "follow repository rules\n");
         env.write_labels(
             "owner/name",
-            &["go", "working", "review", "blocked", "human-review"],
+            &[
+                "go",
+                "working",
+                "review",
+                "fixing",
+                "ci-pending",
+                "blocked",
+                "human-review",
+            ],
         );
 
         let request = RepoAddRequest {
@@ -3044,7 +3135,15 @@ done
         assert!(summary.labels_created.is_empty());
         assert_eq!(
             summary.labels_present,
-            vec!["go", "working", "review", "blocked", "human-review"]
+            vec![
+                "go",
+                "working",
+                "review",
+                "fixing",
+                "ci-pending",
+                "blocked",
+                "human-review"
+            ]
         );
         let note = summary.issue_template_note.as_deref().unwrap();
         assert!(note.contains("matches the task contract"), "note: {note}");
@@ -3310,7 +3409,15 @@ done
             fs::create_dir_all(ctx.repo_dir(repo).unwrap()).unwrap();
             env.write_labels(
                 repo,
-                &["ready", "working", "review", "blocked", "human-review"],
+                &[
+                    "ready",
+                    "working",
+                    "review",
+                    "fixing",
+                    "ci-pending",
+                    "blocked",
+                    "human-review",
+                ],
             );
         }
         fs::write(
@@ -3425,6 +3532,8 @@ done
         assert!(!labels.ok);
         assert!(labels.detail.contains("working"));
         assert!(labels.detail.contains("review"));
+        assert!(labels.detail.contains("fixing"));
+        assert!(labels.detail.contains("ci-pending"));
         assert!(labels.detail.contains("blocked"));
         assert!(labels.detail.contains("human-review"));
         let access = check_by_name(&report, "repo owner/name access");
@@ -3437,6 +3546,59 @@ done
         assert!(!ctx.state_log_path().exists());
         let stored = store.get_repo("owner/name").unwrap().unwrap();
         assert_eq!(stored, repo);
+    }
+
+    #[test]
+    fn migrate_is_noop_without_state_database() {
+        let env = FakeEnv::new();
+        let ctx = env.ctx();
+        let report = migrate(&ctx).unwrap();
+        assert_eq!(report, MigrateReport::default());
+        assert!(env.gh_log().is_empty());
+    }
+
+    #[test]
+    fn migrate_creates_missing_labels_and_pending_ci_label_on_parked_issues() {
+        let env = FakeEnv::new();
+        let ctx = env.ctx();
+        let store = Store::open(&ctx).unwrap();
+        insert_repo(&store, "owner/name", None);
+        let run_id = insert_run(&store, "owner/name", 1, "lumen/issue-1-work", 900, 100);
+        store.set_run_phase(run_id, PHASE_CI_WAIT).unwrap();
+        env.write_labels(
+            "owner/name",
+            &["ready", "working", "review", "blocked", "human-review"],
+        );
+        env.write_issue_view("owner/name", 1, &["working", "review"]);
+
+        let report = migrate(&ctx).unwrap();
+        assert_eq!(
+            report.labels_created,
+            vec!["owner/name:fixing", "owner/name:ci-pending"]
+        );
+        assert_eq!(report.issues_updated, vec!["owner/name#1"]);
+        let gh_log = env.gh_log();
+        assert!(gh_log.contains(
+            "issue edit 1 --add-label ci-pending --remove-label working,review --repo owner/name"
+        ));
+
+        env.write_labels(
+            "owner/name",
+            &[
+                "ready",
+                "working",
+                "review",
+                "fixing",
+                "ci-pending",
+                "blocked",
+                "human-review",
+            ],
+        );
+        env.write_issue_view("owner/name", 1, &["ci-pending"]);
+        let second = migrate(&ctx).unwrap();
+        assert!(second.labels_created.is_empty());
+        assert!(second.issues_updated.is_empty());
+        assert_eq!(env.gh_log().matches("issue edit").count(), 1);
     }
 
     #[test]
@@ -3473,7 +3635,15 @@ done
         env.write_issues("owner/name", &[(4, "issue four", "2026-01-01T00:00:00Z")]);
         env.write_labels(
             "owner/name",
-            &["ready", "working", "review", "blocked", "human-review"],
+            &[
+                "ready",
+                "working",
+                "review",
+                "fixing",
+                "ci-pending",
+                "blocked",
+                "human-review",
+            ],
         );
         fs::create_dir_all(ctx.repo_dir("owner/name").unwrap()).unwrap();
         ctx.ensure_state_dir().unwrap();

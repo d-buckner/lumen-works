@@ -58,7 +58,15 @@ fn acceptance_01_repo_onboarding_and_doctor() {
     assert_eq!(summary["base_branch"], "main");
     assert_eq!(
         summary["labels_created"],
-        json!(["ready", "working", "review", "blocked", "human-review"])
+        json!([
+            "ready",
+            "working",
+            "review",
+            "fixing",
+            "ci-pending",
+            "blocked",
+            "human-review"
+        ])
     );
     assert!(summary["issue_template_note"]
         .as_str()
@@ -66,7 +74,7 @@ fn acceptance_01_repo_onboarding_and_doctor() {
         .contains("issue template matches the task contract"));
     let clone = env.clone_path("o/r");
     assert!(clone.is_dir(), "clone missing at {}", clone.display());
-    assert_eq!(env.count_gh_calls("label create"), 5);
+    assert_eq!(env.count_gh_calls("label create"), 7);
 
     let (status_code, status) = env.run_json(&["status", "--json"]);
     assert_eq!(status_code, 0, "status failed: {status}");

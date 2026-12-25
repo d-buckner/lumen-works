@@ -72,7 +72,9 @@ lumen repo add owner/name --validate './scripts/validate --tier pr'
 
 To use a separate GitHub credential for this repository, pass `--gh-config-dir <dir>`. The directory is a standard `gh` CLI config directory with its own token. Lumen passes `GH_CONFIG_DIR=<dir>` to `gh` and `git` for this repository. Without it, Lumen uses the ambient `gh` auth.
 
-`lumen repo add` creates the missing labels `ready`, `working`, `review`, `blocked`, and `human-review`. It reads repository instructions and the PR template. It does not write or copy files into the target repository. Copy `docs/issue-template.md` into your repository manually if you want to use it.
+`lumen repo add` creates the missing labels `ready`, `working`, `review`, `fixing`, `ci-pending`, `blocked`, and `human-review`. It reads repository instructions and the PR template. It does not write or copy files into the target repository. Copy `docs/issue-template.md` into your repository manually if you want to use it.
+
+`lumen migrate` applies idempotent label migrations to managed repositories. `update.sh` runs it after installing the new binary. It creates missing labels and updates parked issue labels when needed.
 
 Write an issue with the task contract, then add the `ready` label:
 
@@ -101,10 +103,12 @@ lumen doctor
 | `ready` | The issue is eligible for work. Only picked up when the repo owner or the repo's authenticated `gh` account applied the label. |
 | `working` | One run owns the issue. |
 | `review` | The pull request is open and the run is in review. |
+| `fixing` | A fix session is applying review findings. |
+| `ci-pending` | PR checks are pending and the run is parked in `ci_wait`. |
 | `blocked` | A human must answer a question or fix a prerequisite. |
 | `human-review` | A person must review the PR before merge. This fixed label is added only when the risk gate requires it. |
 
-The worker removes `ready`, `working`, `review`, and `blocked` when it finishes. The closed issue is the final state. Do not add delivery labels to pull requests. `human-review` stays on the issue until a person acts.
+The worker removes `ready`, `working`, `review`, `fixing`, `ci-pending`, and `blocked` when it finishes. The closed issue is the final state. Do not add delivery labels to pull requests. `human-review` stays on the issue until a person acts.
 
 ## Issue Contract
 

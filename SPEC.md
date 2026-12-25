@@ -180,7 +180,7 @@ live agent session to watch it or steer it in a new direction.
 
 ### 5.1 Labels
 
-Use five labels by default. Only the `ready` label name is configurable per
+Use seven labels by default. Only the `ready` label name is configurable per
 repository.
 
 | Label | Meaning |
@@ -188,13 +188,21 @@ repository.
 | `ready` | Issue is eligible for work. This label name is configurable. |
 | `working` | One run owns the issue. |
 | `review` | The pull request is open and the run is in review. |
+| `fixing` | A fix session is applying review findings. |
+| `ci-pending` | PR checks are pending and the run is parked in `ci_wait`. |
 | `blocked` | Human action is required. |
 
 Add the fixed label `human-review` only when the risk gate requires a person.
 Only one delivery state label is on an issue at a time: `ready`, `working`,
-`review`, or `blocked`. Never write delivery labels to a PR. Remove `ready`,
-`working`, `review`, and `blocked` when the worker finishes. A closed issue is
-the final state; there is no `done` label.
+`review`, `fixing`, `ci-pending`, or `blocked`. Never write delivery labels to
+a PR. Remove `ready`, `working`, `review`, `fixing`, `ci-pending`, and
+`blocked` when the worker finishes. A closed issue is the final state; there
+is no `done` label.
+
+`lumen migrate` is the upgrade path for label changes. It is idempotent. It
+creates missing default labels on managed repositories and updates labels on
+parked `ci_wait` issues to `ci-pending` when needed. `update.sh` runs it after
+installing the new binary.
 
 ### 5.2 Queue and concurrency
 
@@ -410,7 +418,8 @@ body includes `Fixes #<number>` on its own line.
   and evidence. It also checks architectural conformance: no new dependency,
   abstraction, module layout, public contract, or schema beyond what the issue
   authorizes. A design gap is a finding, not a style note.
-- A fix round applies findings in a new agent session. Bounded to 3 rounds. If
+- A fix round applies findings in a new agent session. Set the issue label to
+  `fixing` while it runs, then swap back to `review`. Bounded to 3 rounds. If
   the same finding repeats twice, stop and ask a human.
 - Re-run repository validation after fixes and update the PR body so it
   matches the final head.
@@ -435,9 +444,10 @@ Merge only when all conditions hold:
 - No other delivery is merging in the same repository. Serialize merges so
   checks on the merged tree cannot race.
 
-When the PR is reviewed and the required checks are still pending, park the
-run in `ci_wait` instead of holding a slot or the merge lock. A later tick
-resumes it when checks finish.
+When the PR is reviewed and the required checks are still pending, set the
+issue label to `ci-pending` and park the run in `ci_wait` instead of holding a
+slot or the merge lock. A later tick resumes it when checks finish and swaps
+the label back to `review`.
 
 Use squash merge by default. Delete the branch after merge. Wait for post-merge
 CI on the base branch. If it fails, pause the queue, open one fix issue or
@@ -449,7 +459,7 @@ paused. A human can still remove the file manually.
 ### Phase 6: Close Out
 
 - The merged PR closes the issue through `Fixes #<number>`. Remove `working`,
-  `ready`, `review`, and `blocked` from the issue.
+  `ready`, `review`, `fixing`, `ci-pending`, and `blocked` from the issue.
 - Post one short final comment with the PR link and merged commit.
 - Remove the worktree, delete the local and remote branch, clear the lease.
 
@@ -608,7 +618,7 @@ post a third comment. Do not merge.
 1. Verify `gh auth` and git access.
 2. Detect the default branch.
 3. Create missing labels: `ready` (or the configured name), `working`,
-   `review`, `blocked`, `human-review`.
+   `review`, `fixing`, `ci-pending`, `blocked`, `human-review`.
 4. Read repository instructions and PR template.
 5. Offer to check for an issue template that matches the task contract in
    section 3.3. Do not rewrite repository files automatically.
@@ -679,6 +689,7 @@ Design goals: fast, predictable, scriptable, and helpful when it fails.
   - `lumen retry <issue>`: expire the lease now so the next tick resumes.
   - `lumen cancel <issue>`: stop a run, clean worktree, remove delivery labels.
   - `lumen doctor`: verify `gh`, `git`, agent binary, state dir, labels, locks.
+  - `lumen migrate`: apply idempotent label migrations to managed repositories.
   - `lumen mcp`: run the MCP server on stdio.
 
 ### 10.3 MCP server
