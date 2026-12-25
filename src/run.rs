@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{
-    build_continuation_prompt, build_implement_prompt, AgentResult, AgentSession,
-    AgentSessionConfig, EventCallback, Question, RunLog,
+    build_conflict_prompt, build_continuation_prompt, build_implement_prompt, AgentResult,
+    AgentSession, AgentSessionConfig, EventCallback, Question, RunLog,
 };
 use crate::config::{
     is_active_phase, Ctx, CHILD_TIMEOUT_SECS, COMMENT_MARKER_PREFIX, HEARTBEAT_SECS, LABEL_BLOCKED,
@@ -37,6 +37,7 @@ pub struct CommandResult {
 }
 
 const MAX_LOG_OUTPUT_BYTES: usize = 4000;
+const REBASE_CONFLICT_ROUNDS: usize = 5;
 
 fn bounded(text: &str) -> String {
     if text.len() <= MAX_LOG_OUTPUT_BYTES {
@@ -1174,6 +1175,153 @@ fn finish_gate_fix(
     Ok(MergeStep::ReviewAgain)
 }
 
+fn finish_branch_update_for_review(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    pr_number: i64,
+    log: &RunLog,
+) -> Result<MergeStep, LumenError> {
+    let details = github::issue_details(repo, run.issue)?;
+    let fresh = store
+        .get_run(run.id)?
+        .ok_or_else(|| LumenError::NotFound(format!("run {} not found", run.id)))?;
+    let worktree = ctx.worktree_path(&run.repo, run.issue, run.id)?;
+    let Some(body_outcome) =
+        prepare_pr_body_for_run(ctx, store, repo, &fresh, &details, log, &worktree)?
+    else {
+        return Ok(MergeStep::Done);
+    };
+    let body = match body_outcome {
+        pr_body::BodyCheckOutcome::Accepted(body) => body,
+        pr_body::BodyCheckOutcome::Blocked { reason, question } => {
+            block_flow(ctx, store, log, repo, &fresh, &reason, &question)?;
+            return Ok(MergeStep::Done);
+        }
+    };
+    let body_path = ctx.run_dir(run.id).join("pr-body.md");
+    fs::write(&body_path, &body)
+        .map_err(|e| LumenError::Runtime(format!("could not write pr-body.md: {e}")))?;
+    github::edit_pr_body(repo, pr_number, &body_path)?;
+    store.clear_run_session_id(run.id)?;
+    store.set_run_phase(run.id, PHASE_REVIEW)?;
+    Ok(MergeStep::ReviewAgain)
+}
+
+fn abort_rebase_best_effort(log: &RunLog, worktree: &Path) {
+    if let Err(err) = merge::abort_rebase(worktree) {
+        log.log(&format!("could not abort rebase: {}", err.message()));
+    }
+}
+
+fn resolve_rebase_conflicts(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    log: &RunLog,
+    worktree: &Path,
+    pr_number: i64,
+    initial_output: String,
+) -> Result<MergeStep, LumenError> {
+    let mut conflict_output = initial_output;
+    for round in 1..=REBASE_CONFLICT_ROUNDS {
+        log.log(&format!(
+            "rebase conflict: asking the agent to resolve (round {round}/{REBASE_CONFLICT_ROUNDS})"
+        ));
+        let prompt = build_conflict_prompt(
+            &run.repo,
+            run.issue,
+            ctx.plan_path(run.id),
+            worktree,
+            &conflict_output,
+        );
+        let config = AgentSessionConfig {
+            run_id: run.id,
+            repo: run.repo.clone(),
+            issue: run.issue,
+            agent_command: repo.agent_command.clone(),
+            workdir: worktree.to_path_buf(),
+            resume_session_id: None,
+        };
+        store.set_run_phase(run.id, PHASE_FIX)?;
+        log.phase(PHASE_FIX);
+        let session = AgentSession::spawn(ctx, &config, log.clone(), None)?;
+        store.set_run_session_id(run.id, session.session_id())?;
+        let result = session.run_structured_turn(&prompt, Duration::from_secs(CHILD_TIMEOUT_SECS));
+        let _ = session.shutdown();
+        match result? {
+            AgentResult::Blocked { reason, question } => {
+                abort_rebase_best_effort(log, worktree);
+                block_flow(ctx, store, log, repo, run, &reason, &question)?;
+                return Ok(MergeStep::Done);
+            }
+            AgentResult::NeedsSplit {
+                reason,
+                proposed_split,
+            } => {
+                abort_rebase_best_effort(log, worktree);
+                let question = Question {
+                    summary: format!(
+                        "The conflict resolution session proposed this split: {proposed_split}. Should I split the task?"
+                    ),
+                    options: vec![
+                        "Split as proposed".to_string(),
+                        "Keep as one issue".to_string(),
+                        "Cancel".to_string(),
+                    ],
+                    recommended: 0,
+                };
+                block_flow(
+                    ctx,
+                    store,
+                    log,
+                    repo,
+                    run,
+                    &format!("needs split: {reason}"),
+                    &question,
+                )?;
+                return Ok(MergeStep::Done);
+            }
+            AgentResult::Done { .. } => {}
+        }
+        if !git::clean_status(worktree)? {
+            let _ = git::git(&["add", "-A"], worktree)?;
+        }
+        match merge::update_branch_from_base(ctx, log, store, run, repo, worktree, &run.branch)? {
+            merge::BranchUpdateOutcome::UpToDate | merge::BranchUpdateOutcome::Rebased { .. } => {
+                return finish_branch_update_for_review(ctx, store, repo, run, pr_number, log);
+            }
+            merge::BranchUpdateOutcome::Conflict { output } => {
+                conflict_output = output;
+            }
+        }
+    }
+    abort_rebase_best_effort(log, worktree);
+    let question = Question {
+        summary:
+            "The rebase conflicts are still unresolved. Should I continue one more round or take over?"
+                .to_string(),
+        options: vec![
+            "Continue one more round".to_string(),
+            "Take over manually".to_string(),
+            "Cancel".to_string(),
+        ],
+        recommended: 1,
+    };
+    block_flow(
+        ctx,
+        store,
+        log,
+        repo,
+        run,
+        &format!("rebase conflict remained after {REBASE_CONFLICT_ROUNDS} agent rounds"),
+        &question,
+    )?;
+    Ok(MergeStep::Done)
+}
+
 fn handle_merge_phase(
     ctx: &Ctx,
     store: &Store,
@@ -1217,40 +1365,12 @@ fn handle_merge_phase(
     match merge::update_branch_from_base(ctx, log, store, run, repo, &worktree, &run.branch)? {
         merge::BranchUpdateOutcome::UpToDate => {}
         merge::BranchUpdateOutcome::Rebased { .. } => {
-            let details = github::issue_details(repo, run.issue)?;
-            let mut fresh = run.clone();
-            fresh.head_sha = store.get_run(run.id)?.and_then(|r| r.head_sha);
-            let Some(body_outcome) =
-                prepare_pr_body_for_run(ctx, store, repo, &fresh, &details, log, &worktree)?
-            else {
-                return Ok(MergeStep::Done);
-            };
-            let body = match body_outcome {
-                pr_body::BodyCheckOutcome::Accepted(body) => body,
-                pr_body::BodyCheckOutcome::Blocked { reason, question } => {
-                    block_flow(ctx, store, log, repo, &fresh, &reason, &question)?;
-                    return Ok(MergeStep::Done);
-                }
-            };
-            let body_path = ctx.run_dir(run.id).join("pr-body.md");
-            fs::write(&body_path, &body)
-                .map_err(|e| LumenError::Runtime(format!("could not write pr-body.md: {e}")))?;
-            github::edit_pr_body(repo, pr_number, &body_path)?;
-            store.clear_run_session_id(run.id)?;
-            store.set_run_phase(run.id, PHASE_REVIEW)?;
-            return Ok(MergeStep::ReviewAgain);
+            return finish_branch_update_for_review(ctx, store, repo, run, pr_number, log);
         }
         merge::BranchUpdateOutcome::Conflict { output } => {
-            let finding = synthetic_finding(
-                format!("Rebase conflict while updating the branch:\n{output}"),
-                "Resolve the conflicts and keep the task changes".to_string(),
+            return resolve_rebase_conflicts(
+                ctx, store, repo, run, log, &worktree, pr_number, output,
             );
-            if let Err(block) = tracker.begin_fix_round(&[finding.clone()]) {
-                let q = block.to_agent_question();
-                block_flow(ctx, store, log, repo, run, &block.reason, &q)?;
-                return Ok(MergeStep::Done);
-            }
-            return finish_gate_fix(ctx, store, repo, run, log, vec![finding]);
         }
     }
     match merge::check_pr_checks(repo, pr_number)? {
