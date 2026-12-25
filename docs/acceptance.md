@@ -52,8 +52,8 @@ timeout 30 lumen doctor --json
 
 Confirm these results:
 
-- `labels_created` lists `ready`, `working`, `review`, `blocked`, and
-  `human-review`, or the labels already exist in the repository.
+- `labels_created` lists `ready`, `working`, `review`, `fixing`, `ci-pending`,
+  `blocked`, and `human-review`, or the labels already exist in the repository.
 - `agent_command` is `pi`, or the agent command you configured.
 - The clone path exists under `$LUMEN_STATE_DIR/repos/OWNER/REPO`.
 - `issue_template_note` reports whether a matching issue template exists.
@@ -95,7 +95,7 @@ Verify these results:
 - The PR has one review summary comment with a pass verdict and evidence.
 - The PR is squash merged into the base branch.
 - The issue has one final result comment with the PR link and merge commit.
-- The issue has no `ready`, `working`, or `blocked` labels after closeout.
+- The issue has no `ready`, `working`, `review`, `fixing`, `ci-pending`, or `blocked` labels after closeout.
 - The PR body matches the final head after any fix round.
 
 Check the base branch history and cleanup:

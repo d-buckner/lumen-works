@@ -95,6 +95,11 @@ const COMMANDS: &[CommandSpec] = &[
         example: "lumen doctor",
     },
     CommandSpec {
+        name: "migrate",
+        description: "Apply idempotent label migrations to managed repositories.",
+        example: "lumen migrate",
+    },
+    CommandSpec {
         name: "mcp",
         description: "Run the MCP server on stdio.",
         example: "lumen mcp",
@@ -284,6 +289,7 @@ fn dispatch(ctx: &Ctx, args: Vec<OsString>, stdout_is_terminal: bool) -> Result<
         "retry" => cmd_retry(ctx, &mut parser),
         "cancel" => cmd_cancel(ctx, &mut parser),
         "doctor" => cmd_doctor(ctx, &mut parser, no_color, stdout_is_terminal),
+        "migrate" => cmd_migrate(ctx, &mut parser),
         "mcp" => cmd_mcp(ctx, &mut parser),
         other => Err(LumenError::Usage(format!(
             "unknown command '{other}'; run 'lumen --help'"
@@ -1637,6 +1643,31 @@ fn cmd_cancel(ctx: &Ctx, parser: &mut lexopt::Parser) -> Result<i32, LumenError>
     Ok(0)
 }
 
+fn cmd_migrate(ctx: &Ctx, parser: &mut lexopt::Parser) -> Result<i32, LumenError> {
+    let cmd = "migrate";
+    let mut json = false;
+    loop {
+        match next_arg(parser, cmd)? {
+            Some(Long("help")) | Some(Short('h')) => {
+                print_command_help(cmd);
+                return Ok(0);
+            }
+            Some(Long("no-color")) => {}
+            Some(Long("json")) => json = true,
+            Some(other) => return Err(unexpected_arg(other, cmd)),
+            None => break,
+        }
+    }
+    let report = service::migrate(ctx)?;
+    if json {
+        print_json(&report)?;
+    } else {
+        println!("labels created: {}", list_or_none(&report.labels_created));
+        println!("issues updated: {}", list_or_none(&report.issues_updated));
+    }
+    Ok(0)
+}
+
 fn cmd_doctor(
     ctx: &Ctx,
     parser: &mut lexopt::Parser,
@@ -1849,6 +1880,7 @@ mod tests {
             "retry",
             "cancel",
             "doctor",
+            "migrate",
             "mcp",
         ];
         let names: Vec<&str> = COMMANDS.iter().map(|spec| spec.name).collect();

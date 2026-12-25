@@ -1430,7 +1430,15 @@ exit 0
         fs::write(clone.join("marker.txt"), "untouched\n").unwrap();
         env.write_labels(
             "owner/name",
-            &["ready", "working", "review", "blocked", "human-review"],
+            &[
+                "ready",
+                "working",
+                "review",
+                "fixing",
+                "ci-pending",
+                "blocked",
+                "human-review",
+            ],
         );
         ctx.ensure_state_dir().unwrap();
         ensure_private_dir(&ctx.locks_dir()).unwrap();
@@ -1720,7 +1728,14 @@ exit 0
             assert_eq!(value["deleted_branch"], false);
             assert_eq!(
                 value["labels_removed"],
-                json!(["ready", "working", "review", "blocked"])
+                json!([
+                    "ready",
+                    "working",
+                    "review",
+                    "fixing",
+                    "ci-pending",
+                    "blocked"
+                ])
             );
             let run = store.get_run(run_id).unwrap().unwrap();
             assert_eq!(run.phase, PHASE_DONE);
@@ -1740,7 +1755,7 @@ exit 0
             let gh_log = env.gh_log();
             assert!(
                 gh_log.contains(
-                    "issue edit 9 --remove-label ready,working,review,blocked --repo owner/name"
+                    "issue edit 9 --remove-label ready,working,review,fixing,ci-pending,blocked --repo owner/name"
                 ),
                 "gh log: {gh_log}"
             );
@@ -1768,7 +1783,15 @@ exit 0
         env.write_issues("owner/name", &[(4, "issue four", "2026-01-01T00:00:00Z")]);
         env.write_labels(
             "owner/name",
-            &["ready", "working", "review", "blocked", "human-review"],
+            &[
+                "ready",
+                "working",
+                "review",
+                "fixing",
+                "ci-pending",
+                "blocked",
+                "human-review",
+            ],
         );
         let clone = ctx.repo_dir("owner/name").unwrap();
         fs::create_dir_all(&clone).unwrap();

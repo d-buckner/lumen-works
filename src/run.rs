@@ -15,9 +15,9 @@ use crate::agent::{
 };
 use crate::config::{
     is_active_phase, Ctx, CHILD_TIMEOUT_SECS, COMMENT_MARKER_PREFIX, HEARTBEAT_SECS, LABEL_BLOCKED,
-    LABEL_HUMAN_REVIEW, LABEL_READY, LABEL_REVIEW, LABEL_WORKING, LEASE_SECS, PHASE_BLOCKED,
-    PHASE_CI_WAIT, PHASE_CLAIM, PHASE_DONE, PHASE_FIX, PHASE_IMPLEMENT, PHASE_MERGE, PHASE_PR,
-    PHASE_PREPARE, PHASE_REVIEW,
+    LABEL_CI_PENDING, LABEL_FIXING, LABEL_HUMAN_REVIEW, LABEL_READY, LABEL_REVIEW, LABEL_WORKING,
+    LEASE_SECS, PHASE_BLOCKED, PHASE_CI_WAIT, PHASE_CLAIM, PHASE_DONE, PHASE_FIX, PHASE_IMPLEMENT,
+    PHASE_MERGE, PHASE_PR, PHASE_PREPARE, PHASE_REVIEW,
 };
 use crate::error::LumenError;
 use crate::git;
@@ -327,6 +327,8 @@ fn block_flow(
         LABEL_READY,
         LABEL_WORKING,
         LABEL_REVIEW,
+        LABEL_FIXING,
+        LABEL_CI_PENDING,
     ];
     let remove = merge::label_removals_present(&details.labels, &remove_candidates);
     let remove_refs: Vec<&str> = remove.iter().map(String::as_str).collect();
@@ -912,6 +914,8 @@ fn handle_pr_phase(
         LABEL_WORKING,
         LABEL_BLOCKED,
         LABEL_HUMAN_REVIEW,
+        LABEL_FIXING,
+        LABEL_CI_PENDING,
     ];
     let remove = merge::label_removals_present(&details.labels, &label_candidates);
     let remove_refs: Vec<&str> = remove.iter().map(String::as_str).collect();
@@ -1041,6 +1045,7 @@ fn handle_review_phase(
                 workdir: worktree.clone(),
                 resume_session_id: None,
             };
+            github::edit_issue_labels(repo, run.issue, &[LABEL_FIXING], &[LABEL_REVIEW])?;
             let result = review::fix_round(
                 ctx,
                 store,
@@ -1130,6 +1135,7 @@ fn handle_review_phase(
             fs::write(&body_path, &body)
                 .map_err(|e| LumenError::Runtime(format!("could not write pr-body.md: {e}")))?;
             github::edit_pr_body(repo, pr_number, &body_path)?;
+            github::edit_issue_labels(repo, run.issue, &[LABEL_REVIEW], &[LABEL_FIXING])?;
             store.clear_run_session_id(run.id)?;
             store.set_run_phase(run.id, PHASE_REVIEW)?;
             Ok(true)
@@ -1188,6 +1194,7 @@ fn finish_gate_fix(
         workdir: worktree.clone(),
         resume_session_id: None,
     };
+    github::edit_issue_labels(repo, run.issue, &[LABEL_FIXING], &[LABEL_REVIEW])?;
     let result = review::fix_round(
         ctx,
         store,
@@ -1258,6 +1265,7 @@ fn finish_gate_fix(
     if let Some(pr_number) = run.pr_number {
         github::edit_pr_body(repo, pr_number, &body_path)?;
     }
+    github::edit_issue_labels(repo, run.issue, &[LABEL_REVIEW], &[LABEL_FIXING])?;
     store.clear_run_session_id(run.id)?;
     store.set_run_phase(run.id, PHASE_REVIEW)?;
     Ok(MergeStep::ReviewAgain)
@@ -1333,6 +1341,7 @@ fn resolve_rebase_conflicts(
             workdir: worktree.to_path_buf(),
             resume_session_id: None,
         };
+        github::edit_issue_labels(repo, run.issue, &[LABEL_FIXING], &[LABEL_REVIEW])?;
         store.set_run_phase(run.id, PHASE_FIX)?;
         log.phase(PHASE_FIX);
         let session = AgentSession::spawn(ctx, &config, log.clone(), None)?;
@@ -1379,6 +1388,7 @@ fn resolve_rebase_conflicts(
         }
         match merge::update_branch_from_base(ctx, log, store, run, repo, worktree, &run.branch)? {
             merge::BranchUpdateOutcome::UpToDate | merge::BranchUpdateOutcome::Rebased { .. } => {
+                github::edit_issue_labels(repo, run.issue, &[LABEL_REVIEW], &[LABEL_FIXING])?;
                 return finish_branch_update_for_review(ctx, store, repo, run, pr_number, log);
             }
             merge::BranchUpdateOutcome::Conflict { output } => {
@@ -1467,6 +1477,7 @@ fn handle_merge_phase(
         }
         merge::PrCheckState::Pending { pending } => {
             let names: Vec<&str> = pending.iter().map(|c| c.name.as_str()).collect();
+            github::edit_issue_labels(repo, run.issue, &[LABEL_CI_PENDING], &[LABEL_REVIEW])?;
             let deadline = now_unix() + CHILD_TIMEOUT_SECS as i64;
             store.set_run_phase(run.id, PHASE_CI_WAIT)?;
             store.set_run_lease(run.id, deadline)?;
@@ -2194,7 +2205,9 @@ sys.exit(0)
             {"name": "go"},
             {"name": "ready"},
             {"name": "working"},
-            {"name": "review"}
+            {"name": "review"},
+            {"name": "fixing"},
+            {"name": "ci-pending"}
         ]);
         fs::write(&issue_json_path, issue_json.to_string()).unwrap();
 
@@ -2202,7 +2215,9 @@ sys.exit(0)
 
         let gh = fs::read_to_string(&fix.gh_log).unwrap();
         assert!(
-            gh.contains("issue edit 1 --add-label blocked --remove-label go,ready,working,review"),
+            gh.contains(
+                "issue edit 1 --add-label blocked --remove-label go,ready,working,review,fixing,ci-pending"
+            ),
             "gh log: {gh}"
         );
         let labels: Vec<String> = serde_json::from_str::<serde_json::Value>(

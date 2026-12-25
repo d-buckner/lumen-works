@@ -22,6 +22,8 @@ pub const DEFAULT_AGENT_COMMAND: &str = "pi";
 pub const LABEL_READY: &str = "ready";
 pub const LABEL_WORKING: &str = "working";
 pub const LABEL_REVIEW: &str = "review";
+pub const LABEL_FIXING: &str = "fixing";
+pub const LABEL_CI_PENDING: &str = "ci-pending";
 pub const LABEL_BLOCKED: &str = "blocked";
 pub const LABEL_HUMAN_REVIEW: &str = "human-review";
 pub const LABEL_SECURITY: &str = "security";
@@ -248,6 +250,8 @@ mod tests {
     #[test]
     fn review_label_is_fixed() {
         assert_eq!(LABEL_REVIEW, "review");
+        assert_eq!(LABEL_FIXING, "fixing");
+        assert_eq!(LABEL_CI_PENDING, "ci-pending");
     }
 
     #[test]

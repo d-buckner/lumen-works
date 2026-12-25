@@ -1806,6 +1806,8 @@ fn block_for_human_review(
     let mut remove_candidates: Vec<&str> = ready_candidates.to_vec();
     remove_candidates.push(config::LABEL_WORKING);
     remove_candidates.push(config::LABEL_REVIEW);
+    remove_candidates.push(config::LABEL_FIXING);
+    remove_candidates.push(config::LABEL_CI_PENDING);
     let remove = label_removals_present(issue_labels, &remove_candidates);
     let remove_refs: Vec<&str> = remove.iter().map(String::as_str).collect();
     let add = [config::LABEL_HUMAN_REVIEW, config::LABEL_BLOCKED];
@@ -2009,6 +2011,8 @@ pub fn closeout(
         config::LABEL_READY,
         config::LABEL_WORKING,
         config::LABEL_REVIEW,
+        config::LABEL_FIXING,
+        config::LABEL_CI_PENDING,
         config::LABEL_BLOCKED,
     ];
     let remove = label_removals_present(&details.labels, &candidates);
@@ -3610,6 +3614,8 @@ mod tests {
                 { "name": "ready" },
                 { "name": "working" },
                 { "name": "review" },
+                { "name": "fixing" },
+                { "name": "ci-pending" },
                 { "name": "blocked" },
                 { "name": "human-review" }
             ],
@@ -3649,7 +3655,7 @@ mod tests {
                     "edit",
                     "1",
                     "--remove-label",
-                    "ready,working,review,blocked",
+                    "ready,working,review,fixing,ci-pending,blocked",
                     "--repo",
                     "o/r"
                 ]

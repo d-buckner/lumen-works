@@ -13,9 +13,9 @@ use signal_hook::SigId;
 
 use crate::agent::RunLog;
 use crate::config::{
-    ensure_private_dir, is_active_phase, Ctx, LABEL_BLOCKED, LABEL_REVIEW, LABEL_WORKING,
-    LEASE_SECS, PHASE_BLOCKED, PHASE_CI_WAIT, PHASE_MERGE, SETTING_GLOBAL_MAX_CONCURRENT,
-    TRANSIENT_RETRIES,
+    ensure_private_dir, is_active_phase, Ctx, LABEL_BLOCKED, LABEL_CI_PENDING, LABEL_FIXING,
+    LABEL_REVIEW, LABEL_WORKING, LEASE_SECS, PHASE_BLOCKED, PHASE_CI_WAIT, PHASE_MERGE,
+    SETTING_GLOBAL_MAX_CONCURRENT, TRANSIENT_RETRIES,
 };
 use crate::error::LumenError;
 use crate::git;
@@ -339,6 +339,14 @@ fn resume_parked_runs(
             ParkOutcome::Resumed => {}
             ParkOutcome::NoSlot | ParkOutcome::Skipped => continue,
         }
+        if let Err(err) =
+            github::edit_issue_labels(repo, run.issue, &[LABEL_REVIEW], &[LABEL_CI_PENDING])
+        {
+            eprintln!("could not swap label on resumed run {}: {err}", run.id);
+            let _ = store.set_run_phase(run.id, PHASE_CI_WAIT);
+            let _ = store.set_run_lease(run.id, run.lease_until);
+            continue;
+        }
         let summary = RunSummary {
             run_id: run.id,
             repo: run.repo.clone(),
@@ -349,6 +357,12 @@ fn resume_parked_runs(
             Ok(()) => report.resumed.push(summary),
             Err(err) => {
                 eprintln!("could not resume parked run {}: {err}", run.id);
+                let _ = github::edit_issue_labels(
+                    repo,
+                    run.issue,
+                    &[LABEL_CI_PENDING],
+                    &[LABEL_REVIEW],
+                );
                 let _ = store.set_run_phase(run.id, PHASE_CI_WAIT);
                 let _ = store.set_run_lease(run.id, run.lease_until);
             }
@@ -447,7 +461,13 @@ fn claim_ready_issues(
             }
             ClaimOutcome::AlreadyActive => continue,
         };
-        let remove_labels = [repo.ready_label.as_str(), LABEL_BLOCKED, LABEL_REVIEW];
+        let remove_labels = [
+            repo.ready_label.as_str(),
+            LABEL_BLOCKED,
+            LABEL_REVIEW,
+            LABEL_FIXING,
+            LABEL_CI_PENDING,
+        ];
         if let Err(err) =
             edit_labels_with_retry(&repo, issue.number, &[LABEL_WORKING], &remove_labels)
         {
@@ -891,7 +911,7 @@ exit 0
             && call.contains("--label go")
             && call.contains("--repo owner/a")));
         assert!(gh_calls.iter().any(|call| {
-            call == "issue edit 7 --add-label working --remove-label go,blocked,review --repo owner/a"
+            call == "issue edit 7 --add-label working --remove-label go,blocked,review,fixing,ci-pending --repo owner/a"
         }));
 
         let lumen_calls = fake.wait_for_lumen_calls(1);
@@ -1613,6 +1633,9 @@ exit 0
         assert_eq!(store.get_run(parked).unwrap().unwrap().phase, PHASE_MERGE);
         assert!(second.claimed.is_empty());
         assert!(store.active_run("owner/a", 3).unwrap().is_none());
+        assert!(fake.gh_calls().iter().any(|call| {
+            call == "issue edit 1 --add-label review --remove-label ci-pending --repo owner/a"
+        }));
     }
     #[test]
     fn closed_issue_before_pr_phase_releases_slot_without_spawning_run() {
