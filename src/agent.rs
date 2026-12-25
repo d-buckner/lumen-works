@@ -1080,6 +1080,26 @@ Your final line must be one JSON object: {schema}",
     )
 }
 
+pub fn build_conflict_prompt(
+    repo: &str,
+    issue: i64,
+    plan_path: impl AsRef<Path>,
+    worktree: impl AsRef<Path>,
+    conflict_output: &str,
+) -> String {
+    format!(
+        "You are resolving a rebase conflict for {repo} issue #{issue}.\n\
+The issue is the full contract. Read the contract at {plan} and work in {worktree}.\n\
+The rebase of the task branch onto the base branch stopped with:\n{conflict_output}\n\
+Resolve every conflict marker, keeping the task changes coherent with the updated base and preserving the task contract. Run the repository validation commands under `timeout` after resolving. Stage the resolved files with `git add`, and do not run `git rebase --continue`, `git rebase --abort`, or `git commit`; the worker continues the rebase after you finish. Do not push, open pull requests, or change labels.\n\
+If a conflict needs a design decision, stop instead of guessing.\n\
+Your final line must be one JSON object: {schema}",
+        plan = plan_path.as_ref().display(),
+        worktree = worktree.as_ref().display(),
+        schema = result_protocol(),
+    )
+}
+
 pub fn build_result_correction_prompt() -> String {
     format!(
         "Return only the required JSON result line on the final line. Use one JSON object in one of these forms: {}. No other text is required.",
@@ -1674,5 +1694,25 @@ mod tests {
         assert!(fix.contains("Scope report:"));
         assert!(fix.contains("high_risk"));
         assert!(fix.contains("\"status\":\"blocked\""));
+
+        let conflict = build_conflict_prompt(
+            "owner/repo",
+            5,
+            Path::new("/state/runs/1/plan.md"),
+            Path::new("/state/worktrees/w"),
+            "CONFLICT (content): Merge conflict in change.txt",
+        );
+        for needle in [
+            "resolving a rebase conflict",
+            "change.txt",
+            "git add",
+            "do not run `git rebase --continue`",
+            "\"status\":\"blocked\"",
+        ] {
+            assert!(
+                conflict.contains(needle),
+                "conflict prompt missing {needle}"
+            );
+        }
     }
 }

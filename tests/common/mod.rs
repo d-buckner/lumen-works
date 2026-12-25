@@ -632,6 +632,8 @@ while True:
     config = load_config()
     if "You are an independent reviewer" in message:
         role = "review"
+    elif "resolving a rebase conflict" in message:
+        role = "conflict"
     elif "fixing review findings" in message:
         role = "fix"
     elif "fixing the PR body check" in message:
@@ -668,6 +670,20 @@ while True:
             action = {"path": name, "content": "review fix for issue %s\n" % issue}
         apply_action(cwd, action, issue)
         last_text = json.dumps({"status": "done", "summary": "Fixed review findings"})
+    elif role == "conflict":
+        resolution = config.get("conflict_resolutions", {}).get(
+            issue, "resolved conflict for issue %s\n" % issue
+        )
+        status = run_git(["diff", "--name-only", "--diff-filter=U"], cwd)
+        for name in status.stdout.splitlines():
+            name = name.strip()
+            if not name:
+                continue
+            target = os.path.join(cwd, name)
+            os.makedirs(os.path.dirname(target) or cwd, exist_ok=True)
+            with open(target, "w") as handle:
+                handle.write(resolution)
+        last_text = json.dumps({"status": "done", "summary": "Resolved rebase conflicts"})
     elif role == "body_repair":
         action = config.get("body_repair_actions", {}).get(issue)
         if action is not None:

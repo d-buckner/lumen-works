@@ -250,6 +250,9 @@ the final state; there is no `done` label.
 - Before merge, update the branch with a rebase or GitHub's update-branch. Do
   not merge `origin/<base>` into the task branch with a merge commit. Use a
   squash merge so `main` stays linear.
+- If the rebase conflicts, a fresh agent session resolves the conflict markers
+  and the worker continues the rebase and pushes the updated branch. A conflict
+  that is still unresolved after bounded rounds blocks for a human.
 - Delete the worktree and branch after merge, close, or cancel. Prune stale
   worktrees and branches at startup and after each run.
 

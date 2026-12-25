@@ -947,6 +947,21 @@ fn unmerged_files(worktree: &Path) -> Result<String, LumenError> {
     Ok(files.join("\n"))
 }
 
+pub fn abort_rebase(worktree: &Path) -> Result<(), LumenError> {
+    if !rebase_in_progress(worktree)? {
+        return Ok(());
+    }
+    let out = git::git(&["rebase", "--abort"], worktree)?;
+    if !out.success() {
+        return Err(LumenError::Runtime(format!(
+            "could not abort rebase in '{}': {}",
+            worktree.display(),
+            out.stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
 pub fn update_branch_from_base(
     ctx: &Ctx,
     log: &RunLog,

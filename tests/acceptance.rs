@@ -1047,3 +1047,48 @@ fn acceptance_15_ignores_ready_issue_labeled_by_non_owner() {
     );
     assert!(issue_comments(&env, "o/r", 1).is_empty());
 }
+
+#[test]
+fn acceptance_16_auto_resolves_rebase_conflict_and_merges() {
+    let env = AcceptanceEnv::new();
+    env.setup_repo("o/r", &[]);
+    env.set_pi_config(|config| {
+        config["implement_actions"] = json!({
+            "1": {"path": "conflict.txt", "content": "branch change\n"}
+        });
+        config["hold_review"] = json!(true);
+        config["conflict_resolutions"] = json!({"1": "resolved change\n"});
+    });
+    env.add_issue("o/r", 1, "Add the widget", &contract_body(), &["ready"]);
+    assert!(env.run_tick().success());
+    env.wait_until("review session to start", TIMEOUT, |env| {
+        !env.pi_prompts_for_role("review").is_empty()
+    });
+
+    let seed = env.root.join("seeds/o_r");
+    fs::write(seed.join("conflict.txt"), "base change\n").unwrap();
+    fs::write(seed.join("base_new.txt"), "base only\n").unwrap();
+    env.git_ok(&["add", "-A"], &seed);
+    env.git_ok(&["commit", "-q", "-m", "Advance base"], &seed);
+    env.git_ok(&["push", "-q", "origin", "main"], &seed);
+
+    env.release_pi();
+    env.wait_for_issue_phase(1, "done", TIMEOUT);
+
+    let conflicts = env.pi_prompts_for_role("conflict");
+    assert_eq!(conflicts.len(), 1, "conflict prompts: {conflicts:?}");
+    let prompt = conflicts[0]["message"].as_str().unwrap_or("");
+    assert!(prompt.contains("conflict.txt"), "prompt: {prompt}");
+    assert!(env.count_git_calls(&["rebase", "--continue"]) >= 1);
+
+    let prs = all_prs(&env, "o/r");
+    assert_eq!(prs.len(), 1);
+    assert_eq!(prs[0]["state"], "MERGED", "pr state: {}", prs[0]);
+    let body = prs[0]["body"].as_str().unwrap();
+    assert!(
+        !body.contains("base_new.txt"),
+        "PR body picked up the new base commit:\n{body}"
+    );
+    assert_eq!(issue_comments(&env, "o/r", 1).len(), 1);
+    assert_eq!(merged_prs(&env, "o/r").len(), 1);
+}
