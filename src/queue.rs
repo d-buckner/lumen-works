@@ -44,6 +44,23 @@ struct Candidate {
     issue: github::ReadyIssue,
 }
 
+#[derive(Default)]
+struct DeferredMerges {
+    global: i64,
+    by_repo: HashMap<String, i64>,
+}
+
+impl DeferredMerges {
+    fn reserve(&mut self, repo: &str) {
+        self.global += 1;
+        *self.by_repo.entry(repo.to_string()).or_insert(0) += 1;
+    }
+
+    fn for_repo(&self, repo: &str) -> i64 {
+        self.by_repo.get(repo).copied().unwrap_or(0)
+    }
+}
+
 enum ClaimOutcome {
     Claimed(i64),
     GlobalFull,
@@ -141,11 +158,19 @@ pub fn tick(ctx: &Ctx) -> Result<TickReport, LumenError> {
     if interrupted.is_set() {
         return Ok(report);
     }
-    resume_parked_runs(ctx, &store, &repos, now, &mut report)?;
+    let deferred_merges = resume_parked_runs(ctx, &store, &repos, now, &mut report)?;
     if interrupted.is_set() {
         return Ok(report);
     }
-    claim_ready_issues(ctx, &store, &repos, now, &mut report, &interrupted)?;
+    claim_ready_issues(
+        ctx,
+        &store,
+        &repos,
+        now,
+        &mut report,
+        &deferred_merges,
+        &interrupted,
+    )?;
 
     Ok(report)
 }
@@ -280,10 +305,11 @@ fn resume_parked_runs(
     repos: &[Repo],
     now: i64,
     report: &mut TickReport,
-) -> Result<(), LumenError> {
+) -> Result<DeferredMerges, LumenError> {
+    let mut deferred = DeferredMerges::default();
     let parked = store.list_ci_wait_runs()?;
     if parked.is_empty() {
-        return Ok(());
+        return Ok(deferred);
     }
     let global_max = store.get_setting(SETTING_GLOBAL_MAX_CONCURRENT)?;
     for run in parked {
@@ -337,7 +363,11 @@ fn resume_parked_runs(
         })?;
         match outcome {
             ParkOutcome::Resumed => {}
-            ParkOutcome::NoSlot | ParkOutcome::Skipped => continue,
+            ParkOutcome::NoSlot => {
+                deferred.reserve(&repo.name);
+                continue;
+            }
+            ParkOutcome::Skipped => continue,
         }
         if let Err(err) =
             github::edit_issue_labels(repo, run.issue, &[LABEL_REVIEW], &[LABEL_CI_PENDING])
@@ -345,6 +375,7 @@ fn resume_parked_runs(
             eprintln!("could not swap label on resumed run {}: {err}", run.id);
             let _ = store.set_run_phase(run.id, PHASE_CI_WAIT);
             let _ = store.set_run_lease(run.id, run.lease_until);
+            deferred.reserve(&repo.name);
             continue;
         }
         let summary = RunSummary {
@@ -365,10 +396,11 @@ fn resume_parked_runs(
                 );
                 let _ = store.set_run_phase(run.id, PHASE_CI_WAIT);
                 let _ = store.set_run_lease(run.id, run.lease_until);
+                deferred.reserve(&repo.name);
             }
         }
     }
-    Ok(())
+    Ok(deferred)
 }
 
 fn claim_ready_issues(
@@ -377,6 +409,7 @@ fn claim_ready_issues(
     repos: &[Repo],
     now: i64,
     report: &mut TickReport,
+    deferred: &DeferredMerges,
     interrupted: &InterruptFlag,
 ) -> Result<(), LumenError> {
     let mut candidates = Vec::new();
@@ -425,11 +458,11 @@ fn claim_ready_issues(
         }
         let repo = candidate.repo;
         let issue = candidate.issue;
-        if global_active >= global_max {
+        if global_active + deferred.global >= global_max {
             break;
         }
         let active_for_repo = repo_active.get(&repo.name).copied().unwrap_or(0);
-        if active_for_repo >= repo.max_concurrent {
+        if active_for_repo + deferred.for_repo(&repo.name) >= repo.max_concurrent {
             continue;
         }
         if store.active_run(&repo.name, issue.number)?.is_some() {
@@ -440,10 +473,12 @@ fn claim_ready_issues(
             None => continue,
         };
         let outcome = store.immediate_transaction(|tx| -> Result<ClaimOutcome, LumenError> {
-            if tx.active_run_count()? >= global_max {
+            if tx.active_run_count()? + deferred.global >= global_max {
                 return Ok(ClaimOutcome::GlobalFull);
             }
-            if tx.active_run_count_for_repo(&repo.name)? >= repo.max_concurrent {
+            if tx.active_run_count_for_repo(&repo.name)? + deferred.for_repo(&repo.name)
+                >= repo.max_concurrent
+            {
                 return Ok(ClaimOutcome::RepoFull);
             }
             if tx.active_run(&repo.name, issue.number)?.is_some() {
@@ -1637,6 +1672,55 @@ exit 0
             call == "issue edit 1 --add-label review --remove-label ci-pending --repo owner/a"
         }));
     }
+    #[test]
+    fn deferred_ready_merge_reserves_slot_before_new_claims() {
+        let fake = FakeQueue::new();
+        let ctx = fake.ctx();
+        let store = Store::open(&ctx).unwrap();
+        let repo = add_repo(&store, "owner/a", 1, None);
+        store
+            .set_setting(SETTING_GLOBAL_MAX_CONCURRENT, "2")
+            .unwrap();
+        let now = unix_now();
+        let active = store
+            .insert_run("owner/a", 10, "lumen/issue-10-active", now + 300, now)
+            .unwrap();
+        let parked = store
+            .insert_run("owner/a", 1, "lumen/issue-1-parked", now + 300, now)
+            .unwrap();
+        store.set_run_phase(parked, PHASE_CI_WAIT).unwrap();
+        store.set_run_pr_number(parked, 5).unwrap();
+        fake.write_pr_checks(
+            5,
+            r#"[{"name":"build","state":"success","bucket":"pass","link":""}]"#,
+        );
+        fake.write_issues("owner/a", &[(2, "Next issue", "2024-01-02T00:00:00Z")]);
+
+        let repos = vec![repo];
+        let mut report = TickReport::default();
+        let deferred = resume_parked_runs(&ctx, &store, &repos, now, &mut report).unwrap();
+        assert_eq!(store.get_run(parked).unwrap().unwrap().phase, PHASE_CI_WAIT);
+        assert_eq!(deferred.global, 1);
+        assert_eq!(deferred.for_repo("owner/a"), 1);
+        assert!(report.resumed.is_empty());
+
+        store.finish_run(active).unwrap();
+        let interrupted = InterruptFlag::register();
+        claim_ready_issues(
+            &ctx,
+            &store,
+            &repos,
+            now,
+            &mut report,
+            &deferred,
+            &interrupted,
+        )
+        .unwrap();
+        assert!(report.claimed.is_empty());
+        assert!(store.active_run("owner/a", 2).unwrap().is_none());
+        assert!(fake.lumen_calls().is_empty());
+    }
+
     #[test]
     fn closed_issue_before_pr_phase_releases_slot_without_spawning_run() {
         let fake = FakeQueue::new();
