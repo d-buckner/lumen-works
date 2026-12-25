@@ -374,6 +374,93 @@ pub(crate) fn block_ci_timeout(
     )
 }
 
+pub(crate) fn issue_closed_without_run_pr(repo: &Repo, run: &Run) -> Result<bool, LumenError> {
+    let details = github::issue_details(repo, run.issue)?;
+    if !details.state.eq_ignore_ascii_case("CLOSED") {
+        return Ok(false);
+    }
+    if let Some(number) = run.pr_number {
+        let view = github::view_pr(repo, number)?;
+        if view.state.eq_ignore_ascii_case("OPEN") || view.state.eq_ignore_ascii_case("MERGED") {
+            return Ok(false);
+        }
+    }
+    if let Some(pr) = github::find_open_pr_for_issue(repo, run.issue)? {
+        if pr.head_branch == run.branch || run.pr_number == Some(pr.number) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn finish_run_for_closed_issue(
+    store: &Store,
+    run: &Run,
+    log: &RunLog,
+) -> Result<(), LumenError> {
+    log.log(&format!(
+        "issue #{} is closed and no open pull request belongs to run {}; closing run",
+        run.issue, run.id
+    ));
+    if let Some(current) = store.get_run(run.id)? {
+        if is_active_phase(&current.phase) {
+            store.finish_run(run.id)?;
+        }
+    }
+    Ok(())
+}
+
+fn close_run_if_issue_closed(
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    log: &RunLog,
+) -> Result<bool, LumenError> {
+    if !issue_closed_without_run_pr(repo, run)? {
+        return Ok(false);
+    }
+    finish_run_for_closed_issue(store, run, log)?;
+    Ok(true)
+}
+
+fn phase_error_question() -> Question {
+    Question {
+        summary: "The run stopped because of an error. How should I proceed?".to_string(),
+        options: vec![
+            "Retry".to_string(),
+            "Take over manually".to_string(),
+            "Cancel".to_string(),
+        ],
+        recommended: 0,
+    }
+}
+
+fn handle_phase_error(
+    ctx: &Ctx,
+    store: &Store,
+    repo: &Repo,
+    run: &Run,
+    log: &RunLog,
+    err: LumenError,
+) -> Result<(), LumenError> {
+    let reason = err.message();
+    log.log(&format!("phase error: {reason}"));
+    if let Some(current) = store.get_run(run.id)? {
+        if is_active_phase(&current.phase) {
+            let question = phase_error_question();
+            if let Err(block_err) = block_flow(ctx, store, log, repo, &current, &reason, &question)
+            {
+                log.log(&format!(
+                    "could not post blocked question: {}",
+                    block_err.message()
+                ));
+                store.block_run(current.id, &reason)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 struct LeaseMonitor {
     stop: Arc<AtomicBool>,
     signal: Arc<AtomicBool>,
@@ -635,10 +722,9 @@ fn build_pr_input(
         repo.max_auto_diff_lines.max(0) as u32,
     )?;
     let log = RunLog::open(ctx.log_path(run.id))?;
-    let (validation_result, _) = run_validation(ctx, repo, &log, worktree)?;
     let plan = fs::read_to_string(ctx.plan_path(run.id)).unwrap_or_default();
     let template = pr_body::find_pr_template(worktree)?;
-    Ok(pr_body::PrBodyInput {
+    let mut input = pr_body::PrBodyInput {
         issue: pr_body::IssueInput {
             number: run.issue,
             title: details.title.clone(),
@@ -651,17 +737,19 @@ fn build_pr_input(
         },
         changed_files: scope_report.changed_files.clone(),
         scope_report,
-        verification: pr_body::VerificationFacts {
-            commands: vec![validation_result],
-            ci_checks: Vec::new(),
-        },
+        verification: pr_body::VerificationFacts::default(),
         agent_notes: pr_body::AgentNotes {
             summary: details.title.trim().to_string(),
             ..Default::default()
         },
         template,
         worktree: worktree.to_path_buf(),
-    })
+    };
+    let preview = pr_body::build_body(&input)?;
+    pr_body::validate_body(&preview, &input.issue)?;
+    let (validation_result, _) = run_validation(ctx, repo, &log, worktree)?;
+    input.verification.commands = vec![validation_result];
+    Ok(input)
 }
 
 fn prepare_pr_body(
@@ -1517,7 +1605,10 @@ pub fn run_issue(ctx: &Ctx, run_id: i64) -> Result<(), LumenError> {
     ctx.ensure_run_dir(run_id)?;
     let log = RunLog::open(ctx.log_path(run_id))?;
     let _ = fs::write(ctx.pid_path(run_id), format!("{}\n", std::process::id()));
-    let result = run_issue_inner(ctx, &store, &repo, &run, &log);
+    let result = match run_issue_inner(ctx, &store, &repo, &run, &log) {
+        Ok(()) => Ok(()),
+        Err(err) => handle_phase_error(ctx, &store, &repo, &run, &log, err),
+    };
     cleanup_run_dir_artifacts(ctx, run_id);
     result
 }
@@ -1530,6 +1621,9 @@ fn run_issue_inner(
     log: &RunLog,
 ) -> Result<(), LumenError> {
     let mut run = initial_run.clone();
+    if close_run_if_issue_closed(store, repo, &run, log)? {
+        return Ok(());
+    }
     let agent_pid = Arc::new(AtomicU32::new(0));
     let monitor = LeaseMonitor::start(ctx.clone(), run.id, log.clone(), Arc::clone(&agent_pid))?;
 
@@ -1544,6 +1638,9 @@ fn run_issue_inner(
 
     // Prepare phase.
     if run.phase == PHASE_PREPARE {
+        if close_run_if_issue_closed(store, repo, &run, log)? {
+            return Ok(());
+        }
         log.phase(PHASE_PREPARE);
         let details = github::issue_details(repo, run.issue)?;
         let clone = ctx.repo_dir(&run.repo)?;
@@ -1557,6 +1654,9 @@ fn run_issue_inner(
 
     // Implement phase.
     if run.phase == PHASE_IMPLEMENT {
+        if close_run_if_issue_closed(store, repo, &run, log)? {
+            return Ok(());
+        }
         log.phase(PHASE_IMPLEMENT);
         let details = github::issue_details(repo, run.issue)?;
         let workdir = ctx.worktree_path(&run.repo, run.issue, run.id)?;
@@ -1662,6 +1762,9 @@ fn run_issue_inner(
         run = store
             .get_run(run.id)?
             .ok_or_else(|| LumenError::NotFound(format!("run {} not found", run.id)))?;
+        if is_active_phase(&run.phase) && close_run_if_issue_closed(store, repo, &run, log)? {
+            return Ok(());
+        }
         match run.phase.as_str() {
             PHASE_PR => {
                 handle_pr_phase(ctx, store, repo, &run, log)?;
@@ -1863,6 +1966,9 @@ def load_comments():
     return json.loads(pathlib.Path(cfg["comments"]).read_text())
 def save_comments(data):
     pathlib.Path(cfg["comments"]).write_text(json.dumps(data))
+if len(args) >= 2 and args[0] == "issue" and args[1] == "list":
+    print("[]")
+    sys.exit(0)
 if len(args) >= 2 and args[0] == "issue" and args[1] == "view":
     print(pathlib.Path(cfg["issue_json"]).read_text())
     sys.exit(0)
@@ -2298,5 +2404,80 @@ sys.exit(0)
             .position(|a| a == "--session")
             .expect("--session");
         assert_eq!(argv[pos + 1], session_file.display().to_string());
+    }
+    #[test]
+    fn validate_body_runtime_error_blocks_run_logs_reason_and_does_not_resume() {
+        let issue_body = "## Problem\nTODO replace this text.\n\n## Expected behavior\n- Build the body from facts.\n\n## Acceptance criteria\n- It works.\n\n## Decisions already made\nUse std.\n\n## Out of scope\nNothing.\n\n## Verification\n- cargo test\n";
+        let action = "mkdir -p src; printf 'fn x() {}\\n' > src/lib.rs; git add -A; git commit -q -m 'Add feature'";
+        let fix = setup(
+            issue_body,
+            "[]",
+            action,
+            "{\"status\":\"done\",\"summary\":\"added\"}",
+            false,
+        );
+        let marker = fix._tmp.path().join("validation-ran");
+        let validate_cmd = format!("touch '{}'", marker.display());
+        let conn = rusqlite::Connection::open(fix.ctx.db_path()).unwrap();
+        conn.execute(
+            "UPDATE repos SET validate_command = ?1 WHERE name = ?2",
+            rusqlite::params![validate_cmd, "o/r"],
+        )
+        .unwrap();
+        drop(conn);
+
+        run_issue(&fix.ctx, fix.run_id).unwrap();
+
+        let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
+        assert_eq!(run.phase, PHASE_BLOCKED);
+        let reason = run.blocked_reason.unwrap();
+        assert!(reason.contains("placeholder"), "{reason}");
+        let log = fs::read_to_string(fix.ctx.log_path(fix.run_id)).unwrap();
+        assert!(log.contains(&reason), "log: {log}");
+        assert!(
+            !marker.exists(),
+            "validation ran before local PR body validation passed"
+        );
+        let report = crate::queue::tick(&fix.ctx).unwrap();
+        assert!(report.resumed.is_empty());
+        assert_eq!(fix.store.active_run_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn closed_issue_before_pr_phase_closes_run_without_validation_or_pr() {
+        let action = "mkdir -p src; printf 'fn x() {}\\n' > src/lib.rs; git add -A; git commit -q -m 'Add feature'";
+        let fix = setup(
+            &valid_body(true),
+            "[]",
+            action,
+            "{\"status\":\"done\",\"summary\":\"added\"}",
+            true,
+        );
+        let issue_json_path = fix._tmp.path().join("bin/gh-state/issue.json");
+        let mut issue_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&issue_json_path).unwrap()).unwrap();
+        issue_json["state"] = serde_json::json!("CLOSED");
+        fs::write(&issue_json_path, issue_json.to_string()).unwrap();
+        let marker = fix._tmp.path().join("validation-ran");
+        let validate_cmd = format!("touch '{}'", marker.display());
+        let conn = rusqlite::Connection::open(fix.ctx.db_path()).unwrap();
+        conn.execute(
+            "UPDATE repos SET validate_command = ?1 WHERE name = ?2",
+            rusqlite::params![validate_cmd, "o/r"],
+        )
+        .unwrap();
+        drop(conn);
+        fix.store.set_run_phase(fix.run_id, PHASE_PR).unwrap();
+
+        run_issue(&fix.ctx, fix.run_id).unwrap();
+
+        let run = fix.store.get_run(fix.run_id).unwrap().unwrap();
+        assert_eq!(run.phase, PHASE_DONE);
+        assert_eq!(fix.store.active_run_count().unwrap(), 0);
+        assert!(!marker.exists());
+        let gh = fs::read_to_string(&fix.gh_log).unwrap();
+        assert!(!gh.contains("pr create"), "gh log: {gh}");
+        let log = fs::read_to_string(fix.ctx.log_path(fix.run_id)).unwrap();
+        assert!(log.contains("closed"), "log: {log}");
     }
 }
